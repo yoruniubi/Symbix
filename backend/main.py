@@ -168,6 +168,33 @@ async def lifespan(_app: FastAPI):
         _danmaku_task = asyncio.create_task(_companion_loop())
     except Exception as e:
         print(f"[companion] danmaku loop failed: {e}")
+
+    # 记忆库定期整理:去重 + 清理过时条目。
+    # 提取管线只增不减,同义改写会重复入库、已完成的目标永远留在 active 里;
+    # 靠这个后台循环定期瘦身。首跑延迟 90s(等 provider/模型就绪、避开启动高峰),
+    # 之后每 24h 一次。失败只打日志,绝不影响主流程。
+    _memory_task: asyncio.Task | None = None
+
+    async def _memory_maintenance_loop():
+        await asyncio.sleep(90)
+        while True:
+            try:
+                summary = await memory_store.consolidate_memories()
+                if summary.get("deleted"):
+                    print(
+                        f"[memory] 整理完成: 清理 {summary['deleted']} 条 "
+                        f"(重复 {summary.get('duplicates', 0)} / 过时 {summary.get('stale', 0)}, "
+                        f"共 {summary.get('total', 0)} 条)"
+                    )
+            except Exception as e:
+                print(f"[memory] 记忆整理失败(不影响主流程): {e}")
+            await asyncio.sleep(24 * 3600)
+
+    try:
+        _memory_task = asyncio.create_task(_memory_maintenance_loop())
+    except Exception as e:
+        print(f"[memory] maintenance loop failed to start: {e}")
+
     # 启动 job schedule：注入业务单例并恢复任务
     try:
         job_manager.build(
@@ -203,6 +230,11 @@ async def lifespan(_app: FastAPI):
     try:
         if _danmaku_task:
             _danmaku_task.cancel()
+    except Exception:
+        pass
+    try:
+        if _memory_task:
+            _memory_task.cancel()
     except Exception:
         pass
     try:

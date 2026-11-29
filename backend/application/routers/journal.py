@@ -1,4 +1,5 @@
 from __future__ import annotations
+import asyncio
 import os.path as osp
 import random
 import sqlite3
@@ -345,3 +346,22 @@ async def journal_memories(
         "summary": _build_category_summary(uid),
         "items": page,
     }
+
+
+@router.post("/journal/memories/consolidate")
+async def journal_consolidate_memories(
+    dry_run: bool = Query(False, description="只审查不删除（预演）"),
+):
+    """手动触发一次记忆库整理（去重 + 清理过时条目）。
+
+    后台每 24h 会自动跑一次（main.py lifespan）；这个端点供手账界面
+    加「整理记忆」按钮、或命令行验证用。整理是 LLM 批量审查，可能耗时
+    几十秒，前端应给 loading 提示。
+
+    dry_run=true 时只返回「会删哪些」，不真删 —— 先看判定是否合理再执行。
+    """
+    try:
+        summary = await memory_store.consolidate_memories(dry_run=dry_run)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"记忆整理失败: {e}")
+    return {"status": "ok", "dry_run": dry_run, **summary}

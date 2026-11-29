@@ -87,6 +87,17 @@ EXTRACTION_PROMPT = """你是一个记忆提取器。阅读以下对话片段，
 4. 如果没有值得记录的内容，输出空数组
 5. 只输出 JSON，不要任何解释性文字
 
+**不要提取**下面这些（它们不是持久事实，写进库里只会变成噪音）：
+- 任务请求/待办：「希望给项目添加 STT 功能」「需要某本书的电子教材」——做完就失效。
+  除非用户明确说「记住我喜欢/我习惯…」，否则不记。
+- 进度快照：「当前进度为第 2 天」「已完成第一部分」——进度天然会过时，
+  断线续跑靠的是会话摘要，不是长期记忆。
+- 一次性的操作细节：「某网站有 60 字符上限」「正在调研某个包名是否被占用」。
+- 你猜测的规律：只记用户明说的、或对话里反复出现的；单次出现的行为不要归纳成「习惯」。
+
+判断标准：这条记忆在**三个月后**还成立吗？到时还用得上吗？
+两个问题有一个答不准，就不要记。
+
 对话片段：
 {chunk}
 
@@ -114,7 +125,42 @@ DECISION_PROMPT = """以下是一条新提取的候选事实，以及库中可�
 - DELETE: 新事实使某条已有记忆过时/不再成立，标注废弃哪条（target_id）
 - NONE: 新事实与已有记忆重复，无需任何操作
 
+**重复的判定**（这是最容易判错的）：两条记忆说的是**同一件事**吗？
+只是措辞或详略不同（如「电脑CPU是i5-12500H」vs「工作电脑为i5-12500H（12核16线程）」）
+不算新事实 —— 新表述没有新增信息时选 NONE；明显更完整/更准确时选 UPDATE
+（target_id 填旧记忆的 id，旧条目会被标记废弃）。
+拿不准时选 NONE：宁可漏存，也不要存重。
+
 只输出JSON: {"action": "ADD|UPDATE|DELETE|NONE", "target_id": 数字或null, "reason": "一句话说明原因"}"""
+
+
+# ═══════════════════════════════════════════════════════════════
+# Consolidation prompt（定期整理：去重 + 清理过时）
+# ═══════════════════════════════════════════════════════════════
+
+CONSOLIDATION_PROMPT = """你在整理一个用户的长期记忆库。今天是 {today}。
+下面是库中的 {count} 条记忆，格式为「id|类别|创建日期|内容」。请逐条审查，找出两类问题：
+
+1. duplicate（重复）：两条或多条记忆说的是**同一件事**，只是措辞或详略不同。
+   保留信息最完整的一条，其余标为 duplicate 并用 keep_id 指向保留的那条。
+2. stale（过时）：记忆描述的状态已不再成立 —— 任务已完成、计划已改变、
+   进度快照已失效、一次性细节已无意义。
+
+审查要点：
+- 身份类（姓名、学校、专业、技术栈、设备型号）几乎总是保留，除非与其他条重复
+- 偏好类（喜欢简洁、偏好中文）通常长期成立
+- 「正在做X」「计划做X」「当前进度为第N天」类最容易过时，重点审查：
+  创建日期久远且明显是短期任务的，倾向判 stale
+- 拿不准就保留。宁可漏删，不可误删 —— 误删一条真实偏好比多留一条噪音严重得多
+
+记忆列表：
+{listing}
+
+只输出 JSON（没有问题就输出空数组）：
+[
+  {"id": 12, "verdict": "duplicate", "keep_id": 11, "reason": "与11重复"},
+  {"id": 20, "verdict": "stale", "reason": "教材已获取，此事已完成"}
+]"""
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -533,8 +579,12 @@ class MemoryStore:
         content = candidate.get("content", "")
         category = candidate.get("category", "")
 
-        # 检索已有相似记忆
-        similar = self.search_similar(content, user_id=uid, k=3, min_score=0.15)
+        # 检索已有相似记忆。
+        # 窗口故意比检索阶段宽(k=5、阈值降到 0.08):这里的目的不是「找最像的」,
+        # 而是「把所有可能的重复都捞出来给 LLM 看」。同义改写的 BM25 分往往
+        # 不高(实测「i5-12500H 12核16线程」被换三种说法录了 4 次,每次都
+        # 因为没进候选窗口而判成 ADD),漏捞一条就是库里多一条重复。
+        similar = self.search_similar(content, user_id=uid, k=5, min_score=0.08)
 
         if not similar:
             # 库中无相似记忆 → 直接 ADD，省一次 LLM 调用
@@ -841,3 +891,182 @@ class MemoryStore:
         )
         conn.commit()
         self._invalidate_bm25_cache(uid)
+
+    # ═════════════════════════════════════════════════════════════
+    # 定期整理（去重 + 清理过时）
+    # ═════════════════════════════════════════════════════════════
+
+    async def consolidate_memories(
+        self,
+        user_id: Optional[str] = None,
+        batch_size: int = 40,
+        max_delete_ratio: float = 0.6,
+        dry_run: bool = False,
+        override_model: Optional[str] = None,
+        override_api_key: Optional[str] = None,
+        override_api_base: Optional[str] = None,
+    ) -> dict:
+        """整理长期记忆库：去重 + 清理过时条目。
+
+        提取管线只增不减：同义改写会重复入库（实测「i5-12500H」录了 4 次），
+        已完成的目标/过时的计划永远留在 active 里。这个整理器定期把全部
+        active 记忆分批交给 LLM 审查，找出两类问题：
+        - duplicate：同一件事的多种说法 → 保留最完整的一条，其余废弃
+        - stale：已不再成立（任务完成/计划改变/进度快照失效）→ 废弃
+
+        安全阀：
+        - 只软删，不重写内容（重写容易引入幻觉）
+        - 单轮删除总量不超过 max_delete_ratio × 存量，超限立即停止
+          （LLM 抽风时最多损失六成，不会清空整个库）
+        - 每条删除都打日志，可追溯
+
+        Args:
+            batch_size: 每批交给 LLM 的记忆条数
+            max_delete_ratio: 单轮删除上限（占 active 总数的比例）
+            dry_run: 只审查不删除（预演，用于确认 LLM 判定是否合理）
+
+        Returns:
+            {total, batches, duplicates, stale, deleted, skipped_batches}
+        """
+        uid = user_id or self.default_user_id
+        rows = self.get_active_memories(uid)
+        # 按 (类别, 内容) 排序后再切批:同义改写几乎总是同类别且字面相近,
+        # 排序后落在同一批里,跨批看不见的重复(实测 i5-12500H 录了 4 次、
+        # 分散在两批而漏判)就能被 LLM 一起看到。
+        rows.sort(key=lambda r: (r["category"], r["content"]))
+        total = len(rows)
+        summary = {"total": total, "batches": 0, "duplicates": 0,
+                   "stale": 0, "deleted": 0, "skipped_batches": 0}
+        # 太少没整理价值，也省一次 LLM 调用
+        if total < 8:
+            return summary
+
+        delete_budget = int(total * max_delete_ratio)
+        today = datetime.now().strftime("%Y-%m-%d")
+
+        for start in range(0, total, batch_size):
+            if summary["deleted"] >= delete_budget:
+                print(f"[Memory] 整理达到单轮删除上限({delete_budget})，提前结束")
+                break
+            batch = rows[start:start + batch_size]
+            listing = "\n".join(
+                f"{r['id']}|{r['category']}|{(r['created_at'] or '')[:10]}|{r['content']}"
+                for r in batch
+            )
+            prompt = (
+                CONSOLIDATION_PROMPT
+                .replace("{today}", today)
+                .replace("{count}", str(len(batch)))
+                .replace("{listing}", listing)
+            )
+            model = self._resolve_model(override_model)
+            try:
+                result = await self.llm_client.chat(
+                    user_input="请审查这批记忆。",
+                    history=[],
+                    override_model=model,
+                    override_api_key=override_api_key,
+                    override_api_base=override_api_base,
+                    system_prompt=prompt,
+                )
+            except Exception as e:
+                print(f"[Memory] 整理批次 LLM 调用失败，跳过该批: {e}")
+                summary["skipped_batches"] += 1
+                continue
+
+            raw = (result.get("content") or "").strip()
+            if not raw and result.get("error"):
+                print(f"[Memory] 整理批次上游报错，跳过该批: {result['error']}")
+                summary["skipped_batches"] += 1
+                continue
+
+            actions = self._parse_consolidation_actions(raw, batch)
+            if not actions:
+                summary["batches"] += 1
+                continue
+
+            conn = self._ensure_conn()
+            now = datetime.now(timezone.utc).isoformat()
+            batch_ids = {r["id"] for r in batch}
+            for act in actions:
+                if summary["deleted"] >= delete_budget:
+                    break
+                mid = act["id"]
+                verdict = act["verdict"]
+                keep_id = act.get("keep_id")
+                # keep_id 必须是同批内的另一条，防止 LLM 幻觉出库外 id
+                if verdict == "duplicate" and keep_id not in batch_ids - {mid}:
+                    continue
+                if not dry_run:
+                    conn.execute(
+                        """UPDATE memories SET status='deleted', superseded_by=?, updated_at=?
+                           WHERE id=? AND user_id=? AND status='active'""",
+                        (keep_id if verdict == "duplicate" else None, now, mid, uid),
+                    )
+                # verdict 是单数(duplicate/stale),summary 键是复数(duplicates/stale)
+                key = "duplicates" if verdict == "duplicate" else "stale"
+                summary[key] = summary.get(key, 0) + 1
+                summary["deleted"] += 1
+                print(
+                    f"[Memory] 整理{'预演' if dry_run else '删除'} #{mid} ({verdict}): "
+                    f"{act.get('reason', '')[:60]} — {act.get('content', '')[:50]}"
+                )
+            if not dry_run:
+                conn.commit()
+                self._invalidate_bm25_cache(uid)
+            summary["batches"] += 1
+
+        return summary
+
+    def _parse_consolidation_actions(self, raw: str, batch: list[dict]) -> list[dict]:
+        """解析整理 LLM 的返回，只保留指向本批、判定合法的动作。
+
+        Returns:
+            [{id, verdict, keep_id, reason, content}]，verdict ∈ {duplicate, stale}
+        """
+        parsed = self._parse_json_array(raw)
+        # LLM 有时会把数组包一层信封({"actions": [...]})。`_parse_json_array`
+        # 碰到对象会包成 [obj],这里把那层信封拆掉。
+        if len(parsed) == 1 and "id" not in parsed[0]:
+            for key in ("actions", "memories", "items", "results"):
+                inner = parsed[0].get(key)
+                if isinstance(inner, list):
+                    parsed = [i for i in inner if isinstance(i, dict)]
+                    break
+        batch_ids = {r["id"] for r in batch}
+        content_by_id = {r["id"]: r["content"] for r in batch}
+        actions: list[dict] = []
+        for item in parsed:
+            if not isinstance(item, dict):
+                continue
+            try:
+                mid = int(item.get("id"))
+            except (TypeError, ValueError):
+                continue
+            if mid not in batch_ids:
+                continue
+            verdict = (item.get("verdict") or "").strip().lower()
+            if verdict not in ("duplicate", "stale"):
+                continue
+            keep_id = item.get("keep_id") or item.get("merge_into")
+            try:
+                keep_id = int(keep_id) if keep_id is not None else None
+            except (TypeError, ValueError):
+                keep_id = None
+            actions.append({
+                "id": mid,
+                "verdict": verdict,
+                "keep_id": keep_id,
+                "reason": (item.get("reason") or "").strip(),
+                "content": content_by_id.get(mid, ""),
+            })
+        return actions
+
+    def close(self):
+        """关闭连接（测试/退出时用；Windows 下不关会导致临时目录删不掉）。"""
+        if self._conn is not None:
+            with self._lock:
+                try:
+                    self._conn.close()
+                finally:
+                    self._conn = None
