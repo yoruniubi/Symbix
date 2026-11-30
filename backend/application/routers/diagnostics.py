@@ -29,6 +29,8 @@ class ClientMemory(BaseModel):
     nodes: int = 0
     messages: int = 0
     uptime_min: float = 0.0
+    # 附加标签(如 fallback=1 表示 rAF 兜底激活中),原样进日志
+    tags: str = ""
 
 
 @router.post("/client-memory")
@@ -40,10 +42,11 @@ def client_memory(payload: ClientMemory) -> dict:
     if now - last < _REPORT_INTERVAL_SEC:
         return {"logged": False}
     _last_report[key] = now
+    suffix = f" {payload.tags}" if payload.tags else ""
     print(
         f"[mem] window={key} heap={payload.heap_mb:.0f}MB "
         f"blobs={payload.blobs} nodes={payload.nodes} messages={payload.messages} "
-        f"uptime={payload.uptime_min:.0f}min",
+        f"uptime={payload.uptime_min:.0f}min{suffix}",
         flush=True,
     )
     return {"logged": True}

@@ -22,6 +22,8 @@ export interface MemorySample {
   nodes: number
   messages: number
   uptimeMin: number
+  /** 附加标签(如 fallback=1),原样进日志;空串表示无 */
+  tags: string
 }
 
 export interface MemorySentinelOptions {
@@ -49,6 +51,8 @@ export interface MemorySentinelOptions {
   reloadDelayMs?: number
   /** 采样上报地址;留空则不上报(测试与独立窗口用) */
   reportUrl?: string
+  /** 每次采样时追加的标签(如 rAF 兜底状态),原样进日志 */
+  tags?: () => string
 }
 
 const SAMPLE_MS = 30_000
@@ -95,7 +99,7 @@ function installBlobProbe(): void {
   }
 }
 
-export function sampleMemory(windowName: string, messages: number = 0): MemorySample {
+export function sampleMemory(windowName: string, messages: number = 0, tags: string = ''): MemorySample {
   const perf = performance as Performance & {
     memory?: { usedJSHeapSize: number }
   }
@@ -114,6 +118,7 @@ export function sampleMemory(windowName: string, messages: number = 0): MemorySa
     nodes,
     messages,
     uptimeMin: Math.round(performance.now() / 60_000),
+    tags,
   }
 }
 
@@ -139,6 +144,7 @@ export function startMemorySentinel(opts: MemorySentinelOptions): () => void {
     reportMs = REPORT_MS,
     reloadDelayMs = 1500,
     reportUrl = '',
+    tags,
   } = opts
 
   let lastWarn = 0
@@ -150,7 +156,7 @@ export function startMemorySentinel(opts: MemorySentinelOptions): () => void {
   installBlobProbe()
 
   const tick = () => {
-    const s = sampleMemory(windowName, messages ? messages() : 0)
+    const s = sampleMemory(windowName, messages ? messages() : 0, tags ? tags() : '')
     const now = Date.now()
 
     // heap 拿不到时(0)只能靠上报的曲线看 DOM 节点增长,不做阈值判断
@@ -195,6 +201,7 @@ async function reportSample(url: string, s: MemorySample): Promise<void> {
         nodes: s.nodes,
         messages: s.messages,
         uptime_min: s.uptimeMin,
+        tags: s.tags,
       }),
     })
   } catch {

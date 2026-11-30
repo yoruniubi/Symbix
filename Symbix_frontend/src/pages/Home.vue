@@ -1439,7 +1439,10 @@ onMounted(() => {
   stopMemorySentinel = startMemorySentinel({
     window: 'home',
     autoReload: false,
-    reportUrl: `${BACKEND_URL}/api/diagnostics/client-memory`, 
+    reportUrl: `${BACKEND_URL}/api/diagnostics/client-memory`,
+    // rAF 兜底激活中会在采样里带 fallback=1:遮挡期间渲染退避若没生效,
+    // 日志里「fallback=1 + 原生内存暴涨」就能直接指认
+    tags: () => (tickerGuard?.isFallback() ? 'fallback=1' : ''),
     onWarn: () => console.warn('[mem] home 窗口内存偏高,建议重启 Symbix'),
     onHard: () => console.warn('[mem] home 窗口内存过高,请重启 Symbix'),
   })
