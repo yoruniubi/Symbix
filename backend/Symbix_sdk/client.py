@@ -47,7 +47,10 @@ def _needs_reasoning_none(error_text: str) -> bool:
     return "function tools" in low or "chat/completions" in low
 
 
-DEFAULT_READ_TIMEOUT = 300.0
+# 上游流式读取超时(秒):两次收到字节之间的最大间隔,首字延迟(长上下文 prefill、
+# 网关排队)也吃这个超时。部分中转站点长上下文首字极慢,300s 不够 → 可用
+# SYMBIX_READ_TIMEOUT 环境变量调大,不必改代码。
+DEFAULT_READ_TIMEOUT = float(os.environ.get("SYMBIX_READ_TIMEOUT") or 300)
 
 # 单条工具结果**进上下文**时的字符上限(保头保尾,中间省略并给模型指路)。
 # 只裁送给模型的那份:SSE 推给前端的 tool_result、检查点记录仍是完整内容。

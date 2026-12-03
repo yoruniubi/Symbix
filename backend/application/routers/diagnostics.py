@@ -50,3 +50,15 @@ def client_memory(payload: ClientMemory) -> dict:
         flush=True,
     )
     return {"logged": True}
+
+
+@router.get("/display-state")
+def display_state() -> dict:
+    """当前显示器电源状态('on' | 'off' | 'dimmed')。
+
+    前端渲染循环暂停/恢复主要靠 SSE 的 display 事件;这个端点用于
+    renderer 重载等场景下主动同步一次初始状态。
+    """
+    from application.services.display_state import get_display_state
+
+    return {"state": get_display_state()}

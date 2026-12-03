@@ -72,7 +72,7 @@ import { useRouter } from 'vue-router'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { WebviewWindow } from '@tauri-apps/api/webviewWindow'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
-import { Application, Texture, AnimatedSprite, TextureSource, Assets } from 'pixi.js'
+import { Application, Texture, AnimatedSprite, TextureSource, Assets, Ticker } from 'pixi.js'
 import { createPetFrameGetter } from '@/utils/petFrameCache'
 import { createDanmakuQueue } from '@/utils/danmakuQueue'
 import { useI18n } from 'vue-i18n'
@@ -201,6 +201,35 @@ let baseSource: TextureSource | null = null
 let loadedAssetUrl: string | null = null
 // rAF 停摆兜底(桌宠窗被完全遮挡时 WebView2 会停投 rAF,导致动画冻住)
 let tickerGuard: TickerResilienceHandle | null = null
+/** 熄屏暂停中(display 事件驱动),采样里带 paused=1 便于排查 */
+let renderPaused = false
+
+// ---- 熄屏渲染暂停(2026-12-01 内存爆炸修复) ----
+// 熄屏(连接待机)但系统未被完全挂起时(如有音频在播),60fps 渲染循环继续向
+// 已停止消费的显示管线提交帧,每帧在原生合成层残留 ~25KB,长时间可累积到
+// OOM。后端监听 Windows 电源广播,经 SSE 推 display 事件;这里据此停/启渲染。
+function suspendPetRender() {
+  if (renderPaused) return
+  renderPaused = true
+  tickerGuard?.suspend()
+  Ticker.shared.stop()
+  app?.ticker.stop()
+  console.info('[pet] 显示器已关闭,暂停渲染循环')
+}
+
+function resumePetRender() {
+  if (!renderPaused) return
+  renderPaused = false
+  Ticker.shared.start()
+  app?.ticker.start()
+  tickerGuard?.resume()
+  console.info('[pet] 显示器已恢复,继续渲染循环')
+}
+
+function applyDisplayState(state?: string) {
+  if (state === 'off' || state === 'dimmed') suspendPetRender()
+  else if (state === 'on') resumePetRender()
+}
 let currentState: PetState = 'idle'
 let actionStartTimer: ReturnType<typeof setTimeout> | null = null
 let actionSettleTimer: ReturnType<typeof setTimeout> | null = null
@@ -753,6 +782,14 @@ async function connectPetEvents() {
       const reader = res.body.getReader()
       const decoder = new TextDecoder('utf-8')
       let buf = ''
+      // 每次(重)连都同步一次显示状态:若熄屏期间发生重连,重连后不会重放
+      // display 事件,不同步的话 Home 会恢复渲染进虚空
+      void fetch(`${BACKEND_URL}/api/diagnostics/display-state`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d: any) => {
+          if (d?.state) applyDisplayState(d.state)
+        })
+        .catch(() => {})
       while (true) {
         const { done, value } = await reader.read()
         if (done) break
@@ -769,6 +806,9 @@ async function connectPetEvents() {
           const type = payload?.type || ev.event
           if (type === 'pet_action') {
             applyRemotePetAction(payload)
+          } else if (type === 'display') {
+            // 后端电源广播:显示器开/关 → 暂停/恢复渲染循环(防熄屏渲染泄漏)
+            applyDisplayState(payload.state)
           } else if (type === 'danmaku' || type === 'proactive') {
             // 弹幕窗按需创建:先入队再建窗,建好/挂载后统一投递。
             // 窗口屏上清空后会自己 close()(见 DanmakuWindow 的 scheduleIdleClose),
@@ -1262,6 +1302,27 @@ onMounted(async () => {
     autoDensity: true,
   })
 
+  // WebGL 上下文丢失守护:GPU 进程在系统内存压力下崩溃/重置时上下文会被逐出,
+  // PIXI 只处理自己主动 force 的丢失(真实丢失不恢复),画布会永久黑掉 ——
+  // 表现为「桌宠突然消失,手动刷新才回来」。丢失后 5s 未恢复就自动重载窗口
+  // (位置在 localStorage、SSE 自动重连、熄屏状态建连即同步,重载是安全的)。
+  let ctxRestoreTimer: number | null = null
+  canvasRef.value.addEventListener('webglcontextlost', () => {
+    console.warn('[pet] WebGL context lost, waiting for restore...')
+    if (ctxRestoreTimer) clearTimeout(ctxRestoreTimer)
+    ctxRestoreTimer = window.setTimeout(() => {
+      console.warn('[pet] WebGL context not restored in 5s, reloading window')
+      window.location.reload()
+    }, 5000)
+  })
+  canvasRef.value.addEventListener('webglcontextrestored', () => {
+    console.warn('[pet] WebGL context restored')
+    if (ctxRestoreTimer) {
+      clearTimeout(ctxRestoreTimer)
+      ctxRestoreTimer = null
+    }
+  })
+
   // 读取上次保存的皮肤，默认 frieren
   let spritesheetPath = '/codex_pet/frieren/spritesheet.webp'
   try {
@@ -1334,7 +1395,8 @@ onMounted(async () => {
   // 遮挡时 WebView2 会停止投递 rAF → Pixi ticker 停摆 → 动画卡住。装一层兜底:
   // 检测到停摆就手动按 60Hz 推进 ticker,帧回来了再交还浏览器。
   tickerGuard = installTickerResilience(app.ticker)
-  // 订阅后端 emit_pet_action → SSE,驱动远程动作
+
+  // 订阅后端 emit_pet_action → SSE,驱动远程动作(建连时会同步一次显示状态)
   void connectPetEvents()
   // 全屏弹幕窗不再开机就建：它是全屏透明 + alwaysOnTop，建着就得养一个
   // renderer（实测能涨到 8GB 量级）。改成「后端推来弹幕事件才建窗」（见
@@ -1440,9 +1502,13 @@ onMounted(() => {
     window: 'home',
     autoReload: false,
     reportUrl: `${BACKEND_URL}/api/diagnostics/client-memory`,
-    // rAF 兜底激活中会在采样里带 fallback=1:遮挡期间渲染退避若没生效,
-    // 日志里「fallback=1 + 原生内存暴涨」就能直接指认
-    tags: () => (tickerGuard?.isFallback() ? 'fallback=1' : ''),
+    // rAF 兜底激活中带 fallback=1;熄屏暂停中带 paused=1,便于日志指认
+    tags: () => {
+      const parts: string[] = []
+      if (renderPaused) parts.push('paused=1')
+      if (tickerGuard?.isFallback()) parts.push('fallback=1')
+      return parts.join(' ')
+    },
     onWarn: () => console.warn('[mem] home 窗口内存偏高,建议重启 Symbix'),
     onHard: () => console.warn('[mem] home 窗口内存过高,请重启 Symbix'),
   })

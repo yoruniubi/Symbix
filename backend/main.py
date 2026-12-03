@@ -225,8 +225,34 @@ async def lifespan(_app: FastAPI):
         import traceback
         traceback.print_exc()
         print(f"[job] failed to start JobScheduler: {e}")
+    # 显示器电源状态监听:熄屏时广播 SSE 让前端暂停渲染循环,
+    # 防止"屏黑但系统醒着"时 60fps 渲染进虚空导致原生内存泄漏(见 display_state.py)
+    from application.services.display_state import start_display_watcher, stop_display_watcher
+
+    _main_loop = asyncio.get_running_loop()
+
+    def _publish_display_state(state: str) -> None:
+        from application.services.pet_action import pet_action
+
+        def _emit() -> None:
+            try:
+                pet_action.publish({"type": "display", "state": state})
+            except Exception:
+                pass
+
+        _main_loop.call_soon_threadsafe(_emit)
+
+    try:
+        start_display_watcher(_publish_display_state)
+    except Exception as e:
+        print(f"[display] watcher failed to start: {e}")
+
     yield
     _force_close_sse("lifespan")
+    try:
+        stop_display_watcher()
+    except Exception:
+        pass
     try:
         if _danmaku_task:
             _danmaku_task.cancel()

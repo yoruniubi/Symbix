@@ -18,6 +18,10 @@ export interface TickerResilienceHandle {
   readonly isFallback: () => boolean
   /** 当前渲染退避间隔(ms);不在兜底时为 0。进日志采样用 */
   readonly currentRenderGap: () => number
+  /** 熄屏等场景整体暂停:停探测、退兜底,不再驱动任何帧(配合 app.ticker.stop) */
+  suspend: () => void
+  /** 从暂停恢复:重置基准并重启探测 */
+  resume: () => void
   /** 解绑监听与定时器 */
   stop: () => void
 }
@@ -65,12 +69,15 @@ export function installTickerResilience(
   let drivenByUs = false
   let fallback = false
   let disposed = false
+  /** 熄屏暂停中:探测与兜底全部停用,渲染循环由外部(app.ticker.stop)负责 */
+  let suspended = false
   /** 距上次真实渲染的时间与当前退避间隔(ms) */
   let lastRender = 0
   let renderGap = renderGapStartMs
   let probeTimer: ReturnType<typeof setInterval> | null = null
 
   const onTick = () => {
+    if (suspended) return
     // 自然帧回来了 → 退出兜底,还给 rAF
     if (fallback && !drivenByUs) {
       fallback = false
@@ -120,6 +127,7 @@ export function installTickerResilience(
   // 若此刻正在兜底,立即补一帧并重置退避 —— 用户大概率正看着窗口,
   // 别让宠物僵到下一个退避点才动
   const onVisibility = () => {
+    if (suspended) return
     if (!document.hidden) {
       lastProgress = performance.now()
       if (fallback && driveTimer !== null) {
@@ -133,23 +141,46 @@ export function installTickerResilience(
   document.addEventListener('visibilitychange', onVisibility)
   window.addEventListener('focus', onVisibility)
 
-  probeTimer = setInterval(() => {
-    if (disposed) return
-    if (document.hidden) {
-      // 页面本来就不可见,不动画是正常的,不触发兜底
-      lastProgress = performance.now()
-      return
-    }
-    if (!fallback && performance.now() - lastProgress >= stallMs) {
-      fallback = true
-      console.warn('[pet] 检测到 rAF 停摆(窗口被遮挡?),切到手动驱动保持动画')
-      startDrive()
-    }
-  }, probeMs)
+  function startProbe() {
+    if (probeTimer !== null || disposed) return
+    probeTimer = setInterval(() => {
+      if (disposed || suspended) return
+      if (document.hidden) {
+        // 页面本来就不可见,不动画是正常的,不触发兜底
+        lastProgress = performance.now()
+        return
+      }
+      if (!fallback && performance.now() - lastProgress >= stallMs) {
+        fallback = true
+        console.warn('[pet] 检测到 rAF 停摆(窗口被遮挡?),切到手动驱动保持动画')
+        startDrive()
+      }
+    }, probeMs)
+  }
+  startProbe()
 
   return {
     isFallback: () => fallback,
     currentRenderGap: () => (fallback ? renderGap : 0),
+    suspend() {
+      if (disposed || suspended) return
+      suspended = true
+      // 退兜底 + 停探测:暂停期间不驱动任何帧,渲染循环交给外部停启
+      fallback = false
+      renderGap = 0
+      stopDrive()
+      if (probeTimer !== null) {
+        clearInterval(probeTimer)
+        probeTimer = null
+      }
+    },
+    resume() {
+      if (disposed || !suspended) return
+      suspended = false
+      // 重置基准,避免把暂停时长误判成停摆而抖一下
+      lastProgress = performance.now()
+      startProbe()
+    },
     stop() {
       disposed = true
       fallback = false   // 解绑后 isFallback() 不应再报 true
