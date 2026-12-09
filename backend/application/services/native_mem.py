@@ -1,0 +1,326 @@
+from __future__ import annotations
+
+import sys
+import time
+from typing import Any
+
+# Toolhelp 快照里我们只关心这个进程名:WebView2 的浏览器/GPU/渲染进程都叫它
+_WEBVIEW_EXE = "msedgewebview2.exe"
+# 宿主进程名(安装版)。开发版是 python.exe 拉起的,故只在找不到时才用进程树兜底
+_HOST_EXE = "symbix.exe"
+# 创建时间对齐容差:渲染进程先于页面加载创建,实测差 10~300ms;
+# 给到 5s 足够宽,又不会把相邻两轮的窗口错配到一起
+_BORN_TOLERANCE_S = 5.0
+# 启动时 6 个 WebView2 进程创建时间挤在 0.3s 内(browser/gpu/utility/renderer 一起起来),
+# 单靠时间对齐会错配到 GPU 进程。必须用命令行区分 renderer。
+_RENDERER_TAG = "--type=renderer"
+# 本应用的 WebView2 私有数据目录片段。归属判定就靠它 —— 这是最硬的证据:
+# 本机同时跑着 Windows 小组件、clash-verge 等一堆 WebView2 应用,
+# 靠进程名/进程树都会混进来(历史上那份「4440MB 暴涨」假证据就是这么来的)。
+_USER_DATA_TAG = "com.frank.symbix"
+
+
+if sys.platform == "win32":
+    import ctypes
+    from ctypes import wintypes as _wt
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _psapi = ctypes.WinDLL("psapi", use_last_error=True)
+
+    _TH32CS_SNAPPROCESS = 0x00000002
+    _MAX_PATH = 260
+    _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    _PROCESS_VM_READ = 0x0010
+    # TOKEN 无关;GetProcessMemoryInfo 用 PROCESS_QUERY_LIMITED_INFORMATION + VM_READ 即可
+
+    class _PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", _wt.DWORD),
+            ("cntUsage", _wt.DWORD),
+            ("th32ProcessID", _wt.DWORD),
+            ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+            ("th32ModuleID", _wt.DWORD),
+            ("cntThreads", _wt.DWORD),
+            ("th32ParentProcessID", _wt.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", _wt.DWORD),
+            ("szExeFile", ctypes.c_wchar * _MAX_PATH),
+        ]
+
+    class _PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
+        _fields_ = [
+            ("cb", _wt.DWORD),
+            ("PageFaultCount", _wt.DWORD),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+            ("PrivateUsage", ctypes.c_size_t),
+        ]
+
+    class _FILETIME(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", _wt.DWORD), ("dwHighDateTime", _wt.DWORD)]
+
+    _kernel32.CreateToolhelp32Snapshot.restype = _wt.HANDLE
+    _kernel32.CreateToolhelp32Snapshot.argtypes = [_wt.DWORD, _wt.DWORD]
+    _kernel32.Process32FirstW.argtypes = [_wt.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    _kernel32.Process32NextW.argtypes = [_wt.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    _kernel32.OpenProcess.restype = _wt.HANDLE
+    _kernel32.OpenProcess.argtypes = [_wt.DWORD, _wt.BOOL, _wt.DWORD]
+    _kernel32.CloseHandle.argtypes = [_wt.HANDLE]
+    _kernel32.GetProcessTimes.argtypes = [
+        _wt.HANDLE,
+        ctypes.POINTER(_FILETIME),
+        ctypes.POINTER(_FILETIME),
+        ctypes.POINTER(_FILETIME),
+        ctypes.POINTER(_FILETIME),
+    ]
+    _psapi.GetProcessMemoryInfo.argtypes = [
+        _wt.HANDLE,
+        ctypes.POINTER(_PROCESS_MEMORY_COUNTERS_EX),
+        _wt.DWORD,
+    ]
+
+    # ── 读进程命令行 ──
+    # 用 ntdll 的 NtQueryInformationProcess(ProcessCommandLineInformation),
+    # 比 WMI/COM 快一个数量级,也不需要新依赖。
+    _ntdll = ctypes.WinDLL("ntdll")
+    _PROCESS_CMD_LINE_INFO = 60
+
+    class _UNICODE_STRING(ctypes.Structure):
+        _fields_ = [
+            ("Length", _wt.USHORT),
+            ("MaximumLength", _wt.USHORT),
+            ("Buffer", ctypes.c_void_p),
+        ]
+
+    def _cmdline(pid: int) -> str:
+        """取进程完整命令行;取不到时返回空串。"""
+        handle = _kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return ""
+        try:
+            size = _wt.ULONG(0)
+            _ntdll.NtQueryInformationProcess(
+                handle, _PROCESS_CMD_LINE_INFO, None, 0, ctypes.byref(size)
+            )
+            need = size.value or 8192
+            buf = ctypes.create_string_buffer(need)
+            status = _ntdll.NtQueryInformationProcess(
+                handle, _PROCESS_CMD_LINE_INFO, buf, need, ctypes.byref(size)
+            )
+            if status != 0:
+                return ""
+            us = _UNICODE_STRING.from_buffer(buf)
+            if not us.Buffer or not us.Length:
+                return ""
+            return ctypes.wstring_at(us.Buffer, us.Length // 2)
+        except Exception:
+            return ""
+        finally:
+            _kernel32.CloseHandle(handle)
+
+    def _renderer_client_id(cmdline: str) -> int | None:
+        """取 --renderer-client-id;不是 renderer 进程返回 None。"""
+        if _RENDERER_TAG not in cmdline:
+            return None
+        for tok in cmdline.split():
+            if tok.startswith("--renderer-client-id="):
+                try:
+                    return int(tok.split("=", 1)[1])
+                except ValueError:
+                    return None
+        return None
+
+    def _filetime_to_epoch(ft: _FILETIME) -> float:
+        """FILETIME(100ns since 1601) → Unix epoch 秒。"""
+        ticks = (ft.dwHighDateTime << 32) | ft.dwLowDateTime
+        return ticks / 1e7 - 11644473600.0
+
+    def _snapshot() -> list[dict[str, Any]]:
+        """枚举全部进程:(pid, ppid, exe 名)。"""
+        out: list[dict[str, Any]] = []
+        snap = _kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+        if snap == _wt.HANDLE(-1).value or not snap:
+            return out
+        try:
+            entry = _PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+            ok = _kernel32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                out.append(
+                    {
+                        "pid": int(entry.th32ProcessID),
+                        "ppid": int(entry.th32ParentProcessID),
+                        "exe": (entry.szExeFile or "").lower(),
+                    }
+                )
+                ok = _kernel32.Process32NextW(snap, ctypes.byref(entry))
+        finally:
+            _kernel32.CloseHandle(snap)
+        return out
+
+    def _proc_stats(pid: int) -> dict[str, float] | None:
+        """单个进程的私有提交(MB)/工作集(MB)/创建时刻(epoch 秒)。"""
+        handle = _kernel32.OpenProcess(
+            _PROCESS_QUERY_LIMITED_INFORMATION | _PROCESS_VM_READ, False, pid
+        )
+        if not handle:
+            return None
+        try:
+            counters = _PROCESS_MEMORY_COUNTERS_EX()
+            counters.cb = ctypes.sizeof(_PROCESS_MEMORY_COUNTERS_EX)
+            if not _psapi.GetProcessMemoryInfo(
+                handle, ctypes.byref(counters), counters.cb
+            ):
+                return None
+            created = _FILETIME()
+            exited = _FILETIME()
+            kernel = _FILETIME()
+            user = _FILETIME()
+            if not _kernel32.GetProcessTimes(
+                handle,
+                ctypes.byref(created),
+                ctypes.byref(exited),
+                ctypes.byref(kernel),
+                ctypes.byref(user),
+            ):
+                return None
+            return {
+                "private_mb": counters.PrivateUsage / (1024 * 1024),
+                "ws_mb": counters.WorkingSetSize / (1024 * 1024),
+                "created_at": _filetime_to_epoch(created),
+            }
+        finally:
+            _kernel32.CloseHandle(handle)
+
+else:  # pragma: no cover - 非 Windows 平台直接空实现
+
+    def _snapshot() -> list[dict[str, Any]]:
+        return []
+
+    def _proc_stats(pid: int) -> dict[str, float] | None:
+        return None
+
+    def _cmdline(pid: int) -> str:
+        return ""
+
+    def _renderer_client_id(cmdline: str) -> int | None:
+        return None
+
+
+def _our_root_pids(procs: list[dict[str, Any]]) -> set[int]:
+    """找出本应用宿主进程的 pid。
+
+    **不可靠**，只作为辅助信号 —— 真正的归属判定在 sample_webview_processes
+    里用 --user-data-dir 做（见那里的注释，之前就是这条兜底把 Windows 小组件、
+    clash-verge 的 renderer 当成自己的了）。
+    """
+    return {p["pid"] for p in procs if p["exe"] == _HOST_EXE}
+
+
+def _descendants(all_pids: list[dict[str, Any]], roots: set[int]) -> set[int]:
+    """广度优先收集 roots 的所有后代 pid。"""
+    children: dict[int, list[int]] = {}
+    for p in all_pids:
+        children.setdefault(p["ppid"], []).append(p["pid"])
+    seen: set[int] = set()
+    queue = list(roots)
+    while queue:
+        pid = queue.pop()
+        for child in children.get(pid, ()):
+            if child in seen or child in roots:
+                continue
+            seen.add(child)
+            queue.append(child)
+    return seen
+
+
+def _webview_pids(all_procs: list[dict[str, Any]]) -> set[int]:
+    """找出属于**本应用**的 WebView2 进程 pid。
+
+    归属只用 --user-data-dir 匹配（它写着 identifier: com.frank.symbix），
+    因为本机常时跑着多个 WebView2 应用，进程名和进程树都不可靠。
+    进程树只作为**补充条件**：user-data-dir 对不上但确实是宿主后代的也算 ——
+    用于 dev 模式下数据目录不同的情况，但不会把外部应用招进来。
+    """
+    roots = _our_root_pids(all_procs)
+    tree = (_descendants(all_procs, roots) | roots) if roots else set()
+    mine: set[int] = set()
+    for p in all_procs:
+        if p["exe"] != _WEBVIEW_EXE:
+            continue
+        cmdline = _cmdline(p["pid"])
+        by_data_dir = _USER_DATA_TAG in cmdline
+        if by_data_dir or p["pid"] in tree:
+            mine.add(p["pid"])
+    return mine
+
+
+def sample_webview_processes(renderers_only: bool = False) -> list[dict[str, Any]]:
+    """列出本应用 WebView2 进程的原生内存占用。
+
+    Args:
+        renderers_only: 只保留窗口渲染进程(带 --type=renderer 的)。
+            内存归因到窗口时**必须**用它 —— 启动时 browser/gpu/utility/renderer
+            创建时间挤在 0.3s 内,只靠时间会错配到 GPU 进程。
+    Returns:
+        每项 {pid, private_mb, ws_mb, created_at, renderer_id};取不到统计信息的进程被跳过。
+    """
+    if not sys.platform == "win32":
+        return []
+    all_procs = _snapshot()
+    if not all_procs:
+        return []
+    mine = _webview_pids(all_procs)
+    out: list[dict[str, Any]] = []
+    for p in all_procs:
+        if p["exe"] != _WEBVIEW_EXE or p["pid"] not in mine:
+            continue
+        stats = _proc_stats(p["pid"])
+        if not stats:
+            continue
+        # 命令行解析稍贵,只在本应用的少量 WebView2 进程上做
+        renderer_id = _renderer_client_id(_cmdline(p["pid"]))
+        if renderers_only and renderer_id is None:
+            continue
+        out.append({"pid": p["pid"], "renderer_id": renderer_id, **stats})
+    out.sort(key=lambda x: x["created_at"])
+    return out
+
+
+def attribute_window(procs: list[dict[str, Any]], born_at: float) -> dict[str, Any] | None:
+    """按创建时间把某个窗口的页面对齐到它的 renderer 进程。
+
+    Args:
+        procs: sample_webview_processes(renderers_only=True) 的结果
+        born_at: 窗口页面的 performance.timeOrigin 对应的 epoch 秒
+    Returns:
+        该窗口的渲染进程 {pid, private_mb, ws_mb, created_at, renderer_id};
+        对齐失败返回 None。
+    """
+    if not procs or born_at <= 0:
+        return None
+    # 页面的 timeOrigin 必然晚于承载它的 renderer 创建时间(进程先起,再加载页面)
+    near = [
+        p
+        for p in procs
+        if p.get("renderer_id") is not None
+        and 0 <= born_at - p["created_at"] <= _BORN_TOLERANCE_S
+    ]
+    if not near:
+        return None
+    return max(near, key=lambda p: p["private_mb"])
+
+
+def total_private_mb() -> float:
+    """本应用 WebView2 进程私有提交合计(MB)。"""
+    return sum(p["private_mb"] for p in sample_webview_processes())
+
+
+def now_epoch() -> float:
+    return time.time()

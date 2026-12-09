@@ -997,6 +997,25 @@ async function ensureDanmakuWindow() {
   }
 }
 
+/** 等窗口在 Tauri 侧真正就绪。
+ *  光等 'tauri://created' 的话,创建失败(只发 'tauri://error')时这个 Promise
+ *  永不 settle,会连带把 pushDanmaku 卡住。所以拿超时和 error 一起竞速。
+ */
+function waitWindowCreated(win: WebviewWindow, timeoutMs: number): Promise<void> {
+  return new Promise((resolve) => {
+    let settled = false
+    const done = () => {
+      if (settled) return
+      settled = true
+      window.clearTimeout(timer)
+      resolve()
+    }
+    const timer = window.setTimeout(done, timeoutMs)
+    void win.once('tauri://created', done).catch(done)
+    void win.once('tauri://error', done).catch(done)
+  })
+}
+
 async function createDanmakuWindow() {
   try {
     // 先检查后端配置:弹幕总开关关闭则不创建
@@ -1053,7 +1072,12 @@ async function createDanmakuWindow() {
       resizable: false,
       shadow: false,
     })
-    // 创建后双保险:穿透 + 不可聚焦
+    // 创建后双保险:穿透 + 不可聚焦。
+    // 刚 new 出来的瞬间窗口可能还没在 Tauri 侧注册好,此时调 window 相关 API
+    // 会报 `window not found`(日志里确实抓到过)。所以等 created 事件再调。
+    // 必须带超时和 error 竞速:创建失败时只会发 'tauri://error',
+    // 光等 created 会把 pushDanmaku 永久卡住。
+    await waitWindowCreated(win, 3000)
     try {
       await win.setIgnoreCursorEvents(true)
       await win.setFocusable(false)
@@ -1074,6 +1098,22 @@ async function createDanmakuWindow() {
 //
 /** 把一条弹幕事件送给弹幕窗;窗口不在就先建 */
 async function pushDanmaku(payload: any) {
+  // 每轮对话结束后端都会发 complete / error,而完成/失败这两种反馈
+  // Home 已经通过 agent-status 气泡给过了(applyAgentStatus)。
+  // 之前这里不分种类一律建全屏窗,结果日志里 window=danmaku 上报 559 次、
+  // 每轮对话都要克隆一个全屏透明 alwaysOnTop 的 renderer(〜50MB)再 45s 后销毁 ——
+  // 这是最确定的一个内存 churn 源。
+  // 所以:窗已存在就照常转发(零成本);不存在就只用桌宠气泡表达,不建窗。
+  const kind = String(payload?.kind || '')
+  const isRoundEnd = kind === 'complete' || kind === 'error'
+  if (isRoundEnd) {
+    const existing = await WebviewWindow.getByLabel('danmaku')
+    if (!existing) {
+      const text = String(payload?.text || '').trim()
+      if (text) showBubble(text, 3200)
+      return
+    }
+  }
   await ensureDanmakuWindow()
   await danmakuQueue.push(payload)
 }
@@ -1502,6 +1542,9 @@ onMounted(() => {
     window: 'home',
     autoReload: false,
     reportUrl: `${BACKEND_URL}/api/diagnostics/client-memory`,
+    // 原生内存:JS 堆永远几十 MB,真正涨到 GB 级的是 renderer 私有提交。
+    // home 不自动重载(会打断动作/重置位置),所以这里只拿数字给日志用。
+    nativeUrl: `${BACKEND_URL}/api/diagnostics/native-mem`,
     // rAF 兜底激活中带 fallback=1;熄屏暂停中带 paused=1,便于日志指认
     tags: () => {
       const parts: string[] = []

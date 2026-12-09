@@ -17,14 +17,39 @@
 export interface MemorySample {
   window: string
   heapMB: number
-  /** 当前存活的 Blob URL 数。JS 堆不涨但 renderer 私有内存涨时，这里会涨。 */
+  /** 存活的 Blob URL 数。JS 堆不涨但 renderer 私有内存涨时，这里会涨。 */
   blobs: number
   nodes: number
   messages: number
   uptimeMin: number
   /** 附加标签(如 fallback=1),原样进日志;空串表示无 */
   tags: string
+  /** 该窗口 renderer 的原生私有内存(MB);0/undefined 表示这次没采到或没启用原生采样 */
+  nativeMB?: number
 }
+
+/**
+ * 原生内存(MB)。从后端拿 —— JS 读不到自己进程的私有提交。
+ *
+ * 这是整个哨兵的关键：`performance.memory` 永远停在几十 MB，真正涨到 GB 级的是
+ * renderer 的**原生私有提交**。按 JS 堆设 1200/2500MB 的阈值等于永不触发。
+ */
+async function fetchNativeMB(url: string, bornAt: number): Promise<number> {
+  try {
+    // 用 GET 而不是复用 POST 上报：上报有 5 分钟频控（按 window 键去重），
+    // 探针若走同一条路会把真正的采样挤掉，日志里就只剩 heap=0 的探针行。
+    const res = await fetch(`${url}?born_at=${bornAt}`)
+    if (!res.ok) return 0
+    const data = (await res.json()) as { native_mb?: number }
+    return typeof data.native_mb === 'number' ? data.native_mb : 0
+  } catch {
+    // 后端没起来 / 端口未知时静默：诊断不能反过来制造噪音
+    return 0
+  }
+}
+
+/** 哨兵最近一次采到的本窗口原生内存(MB)。调试用(控制台读) */
+export const nativeMBState = { value: 0 }
 
 export interface MemorySentinelOptions {
   /** 窗口标识,进日志用 */
@@ -53,12 +78,17 @@ export interface MemorySentinelOptions {
   reportUrl?: string
   /** 每次采样时追加的标签(如 rAF 兜底状态),原样进日志 */
   tags?: () => string
+  /** 从后端取本窗口原生内存(MB)的地址;留空则不看原生内存 */
+  nativeUrl?: string
 }
 
 const SAMPLE_MS = 30_000
 const REPORT_MS = 5 * 60_000
 const WARN_COOLDOWN_MS = 10 * 60_000
 const HARD_COOLDOWN_MS = 2 * 60_000
+/** 原生内存软线/硬线(MB)。WC 的自主预算约 1.5GB,过 1GB 就该回收了 */
+const NATIVE_WARN_MB = 900
+const NATIVE_HARD_MB = 1500
 
 /** 采一次样。`performance.memory` 只有 Chromium 有,拿不到就退化成 0。 */
 /**
@@ -145,17 +175,33 @@ export function startMemorySentinel(opts: MemorySentinelOptions): () => void {
     reloadDelayMs = 1500,
     reportUrl = '',
     tags,
+    nativeUrl = '',
   } = opts
 
   let lastWarn = 0
   let lastHard = 0
   let lastReport = 0
   let warnedHeap = 0
+  let warnedNative = 0
+  // 重入保护:tick 现在要等一次本机 HTTP 往返,若慢于采样间隔会叠着跑
+  let running = false
+  // 本窗口页面加载的绝对时刻:原生内存归因靠它跟 renderer 进程创建时间对齐
+  const bornAt = performance.timeOrigin / 1000
 
   // 一开始就装，别等到第一次采样——否则启动到首次 tick 之间建的 Blob 会漏计
   installBlobProbe()
 
-  const tick = () => {
+  const tick = async () => {
+    if (running) return
+    running = true
+    try {
+      await sampleOnce()
+    } finally {
+      running = false
+    }
+  }
+
+  const sampleOnce = async () => {
     const s = sampleMemory(windowName, messages ? messages() : 0, tags ? tags() : '')
     const now = Date.now()
 
@@ -179,17 +225,45 @@ export function startMemorySentinel(opts: MemorySentinelOptions): () => void {
 
     if (reportUrl && reportMs > 0 && now - lastReport > reportMs) {
       lastReport = now
-      void reportSample(reportUrl, s)
+      void reportSample(reportUrl, s, bornAt)
+    }
+
+    // —— 原生内存兜底 ——
+    // 这一段才是真正防「吃穿 8GB」的那个。JS 堆几十年也到不了阈值，
+    // 而 renderer 的私有提交会。重不重载只看这里的数字。
+    if (nativeUrl) {
+      const nativeMB = await fetchNativeMB(nativeUrl, bornAt)
+      if (nativeMB > 0) {
+        nativeMBState.value = nativeMB
+        const isHard = nativeMB > NATIVE_HARD_MB
+        const isWarn = nativeMB > NATIVE_WARN_MB
+        if (isHard && now - lastHard > HARD_COOLDOWN_MS) {
+          lastHard = now
+          onHard?.({ ...s, nativeMB })
+          if (autoReload && canReload()) {
+            // 原生内存不会因为“等一会”而回落；这里必须真动手
+            window.setTimeout(() => window.location.reload(), reloadDelayMs)
+            return
+          }
+        } else if (isWarn && now - lastWarn > WARN_COOLDOWN_MS) {
+          // 同上，只在明显继续涨时才再提醒
+          if (nativeMB > warnedNative * 1.25) {
+            warnedNative = nativeMB
+            lastWarn = now
+            onWarn?.({ ...s, nativeMB })
+          }
+        }
+      }
     }
   }
 
   tick()
-  const timer = window.setInterval(tick, intervalMs)
+  const timer = window.setInterval(() => { void tick() }, intervalMs)
   return () => window.clearInterval(timer)
 }
 
 /** 上报一条采样到后端日志。失败静默 —— 诊断功能不能反过来制造噪音。 */
-async function reportSample(url: string, s: MemorySample): Promise<void> {
+async function reportSample(url: string, s: MemorySample, bornAt: number): Promise<void> {
   try {
     await fetch(url, {
       method: 'POST',
@@ -202,6 +276,7 @@ async function reportSample(url: string, s: MemorySample): Promise<void> {
         messages: s.messages,
         uptime_min: s.uptimeMin,
         tags: s.tags,
+        born_at: bornAt,
       }),
     })
   } catch {

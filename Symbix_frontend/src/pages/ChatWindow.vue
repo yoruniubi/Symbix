@@ -759,6 +759,9 @@ onMounted(() => {
     messages: () => messages.value.length,
     canReload: () => !loading.value,
     reportUrl: `${BACKEND_URL}/api/diagnostics/client-memory`,
+    // 只看原生私有提交做阈值判断 —— JS 堆这个窗口也就几十 MB，
+    // 之前按堆设的 1200/2500MB 永远不会触发，等于没有兜底。
+    nativeUrl: `${BACKEND_URL}/api/diagnostics/native-mem`,
     onWarn: () => messageUi.warning(t('chat.memoryHigh'), { duration: 10000 }),
     onHard: () => messageUi.warning(t('chat.memoryCritical'), { duration: 8000 }),
   })

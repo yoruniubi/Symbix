@@ -1282,6 +1282,7 @@ onMounted(() => {
     window: 'setting',
     autoReload: true,
     reportUrl: `${BACKEND_URL}/api/diagnostics/client-memory`,
+    nativeUrl: `${BACKEND_URL}/api/diagnostics/native-mem`,
     onWarn: (s) => console.warn(`[mem] setting 窗口内存偏高 ${s.heapMB.toFixed(0)}MB,建议重启`),
     onHard: (s) => console.warn(`[mem] setting 窗口内存过高 ${s.heapMB.toFixed(0)}MB,将自动重载`),
   })

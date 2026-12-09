@@ -38,17 +38,6 @@
       </template>
       <template v-else>
         <!-- Reasoning (思维过程) — 仅非空内容时展示 -->
-        <!-- 运行中插话:任务进行中补充的话,小气泡原样上屏 -->
-        <div v-if="msg.injected && msg.injected.length" class="injected-block">
-          <div v-for="(it, i2) in msg.injected" :key="i2" class="injected-bubble">
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;">
-              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
-            </svg>
-            <span class="injected-badge">{{ t('chat.injectedBadge') }}</span>
-            <span>{{ it }}</span>
-          </div>
-        </div>
-
         <div v-if="hasReasoning" class="reasoning-block">
           <div class="reasoning-header" @click="toggleReasoning">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -159,6 +148,20 @@
             :is-dark="isDark"
           />
           <div v-else class="msg-text">{{ plainContent }}</div>
+        </div>
+
+        <!-- 运行中插话:任务进行中补充的话,小气泡原样上屏。
+             故意放在正文之后:插话是用户在生成期间敲的字,贴着正文底部
+             (也就是贴着输入框)才能一眼确认「真的插进去了」;放顶部时
+             长回复/长 steps 会把它顶出视口,用户根本看不到。 -->
+        <div v-if="msg.injected && msg.injected.length" class="injected-block">
+          <div v-for="(it, i2) in msg.injected" :key="i2" class="injected-bubble">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;">
+              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+            </svg>
+            <span class="injected-badge">{{ t('chat.injectedBadge') }}</span>
+            <span>{{ it }}</span>
+          </div>
         </div>
 
         <!-- ── 以下是「本轮结果区」:产物 / 待决策卡 ──────────────────

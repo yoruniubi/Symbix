@@ -342,6 +342,9 @@ onMounted(async () => {
     // 报点进后端日志。之前没传 reportUrl,日志里从来没有 window=danmaku 这行,
     // 它涨到 8.2GB 都是靠外部采样进程内存才发现的 —— 这是个监控盲区。
     reportUrl: `${BACKEND_URL}/api/diagnostics/client-memory`,
+    // 全屏透明窗一旦重载会清屏，所以也不自动重载；但它的原生内存必须可见，
+    // 否则又回到「只能靠外部进程采样才能发现」的盲区。
+    nativeUrl: `${BACKEND_URL}/api/diagnostics/native-mem`,
     // 弹幕条数,用来分辨「层数涨」还是「JS 堆涨」
     messages: () => activeDanmaku.value.length,
     onWarn: (s) => console.warn('[danmaku] 内存偏高:', s.heapMB.toFixed(0), 'MB'),
