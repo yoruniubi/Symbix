@@ -35,6 +35,7 @@ fn set_tray_locale(app: tauri::AppHandle, locale: String) -> Result<(), String> 
 }
 
 mod backend;
+mod single_instance;
 
 /// 装更新前收掉后端(前端在 `update.install()` 之前调)。
 ///
@@ -134,6 +135,15 @@ pub fn run() {
     // 必须早于任何 reqwest 客户端构造(tauri-plugin-http 每次请求都会新建客户端)
     ensure_loopback_bypasses_proxy();
 
+    // 单实例保护:这一步必须早于 Builder.build() —— 一旦 build 了,
+    // 窗口、托盘、后端拉起都开始了,再退出就得把它们逐件收掉,还留下
+    // 一闪而过的窗口。第二个实例在这里通知已在跑的实例「把桌宠露出来」,
+    // 然后直接退出。见 single_instance 模块注释。
+    if let single_instance::Guard::Secondary = single_instance::acquire() {
+        println!("[single-instance] 已有实例在跑,本次启动仅唤起已有窗口后退出");
+        return;
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_http::init())
@@ -158,6 +168,17 @@ pub fn run() {
             // 放最前面是为了让第一条 backend-status 事件(至少 starting)早于
             // 前端挂载,前端拿到的状态不会是空字符串。
             backend::launch(app.handle().clone());
+
+            // 监听「第二个实例的唤起请求」:收到就把桌宠显出来并抬到前面,
+            // 与托盘菜单的「显示」同效(用户重复点快捷方式时期的待就是它回来)
+            let handle = app.handle().clone();
+            single_instance::spawn_show_listener(move || {
+                if let Some(window) = handle.get_webview_window("main") {
+                    let _ = window.unminimize();
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+            });
 
             // 确保 Windows 上透明窗口生效
             #[cfg(target_os = "windows")]

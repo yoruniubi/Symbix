@@ -37,4 +37,8 @@ tauri-plugin-process = "2"
 windows = { version = "0.62", features = [
   "Win32_Foundation",
   "Win32_UI_WindowsAndMessaging",
+  # 单实例保护用命名 Mutex + 命名事件(CreateMutexW / CreateEventW)。
+  # 这两个 API 收 SECURITY_ATTRIBUTES 参数,所以还要 Win32_Security。
+  "Win32_System_Threading",
+  "Win32_Security",
 ] }
