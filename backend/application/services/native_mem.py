@@ -11,6 +11,12 @@ _HOST_EXE = "symbix.exe"
 # 创建时间对齐容差:渲染进程先于页面加载创建,实测差 10~300ms;
 # 给到 5s 足够宽,又不会把相邻两轮的窗口错配到一起
 _BORN_TOLERANCE_S = 5.0
+# 归因失败后的**退化容差**:窗口的 renderer 可能比页面早几十秒启动(启动时预热、
+# 或者 renderer 在窗口关闭后被下一个窗口复用)。只用 5s 会让 native_mb 静默变 0,
+# 哨兵的 900/1500MB 双阈值就永久失效 —— 这是 2026-12-13 那次 4.25GB 暴涨没被
+# 任何日志捕获的直接原因。所以退化区间给到 10 分钟,但只在**够不到 5s 的精确
+# 匹配**时才启用,并且结果里带上 confidence 让调用方能判断可信度。
+_BORN_FALLBACK_S = 600.0
 # 启动时 6 个 WebView2 进程创建时间挤在 0.3s 内(browser/gpu/utility/renderer 一起起来),
 # 单靠时间对齐会错配到 GPU 进程。必须用命令行区分 renderer。
 _RENDERER_TAG = "--type=renderer"
@@ -124,6 +130,13 @@ if sys.platform == "win32":
         finally:
             _kernel32.CloseHandle(handle)
 
+    def _proc_type(cmdline: str) -> str:
+        """命令行里的 --type=xxx(renderer/gpu-process/utility/空=浏览器进程)。"""
+        for tok in cmdline.split():
+            if tok.startswith("--type="):
+                return tok.split("=", 1)[1] or "unknown"
+        return "browser"
+
     def _renderer_client_id(cmdline: str) -> int | None:
         """取 --renderer-client-id;不是 renderer 进程返回 None。"""
         if _RENDERER_TAG not in cmdline:
@@ -193,6 +206,10 @@ if sys.platform == "win32":
             return {
                 "private_mb": counters.PrivateUsage / (1024 * 1024),
                 "ws_mb": counters.WorkingSetSize / (1024 * 1024),
+                # 峰值工作集/峰值提交是**不可回落**的:暴涨持续 45s 就自己还回去了,
+                # 3s 一次的轮询都可能错过当前值。峰值能证伪「它曾经涨过」。
+                "peak_ws_mb": counters.PeakWorkingSetSize / (1024 * 1024),
+                "peak_private_mb": counters.PeakPagefileUsage / (1024 * 1024),
                 "created_at": _filetime_to_epoch(created),
             }
         finally:
@@ -211,6 +228,9 @@ else:  # pragma: no cover - 非 Windows 平台直接空实现
 
     def _renderer_client_id(cmdline: str) -> int | None:
         return None
+
+    def _proc_type(cmdline: str) -> str:
+        return "unknown"
 
 
 def _our_root_pids(procs: list[dict[str, Any]]) -> set[int]:
@@ -269,7 +289,8 @@ def sample_webview_processes(renderers_only: bool = False) -> list[dict[str, Any
             内存归因到窗口时**必须**用它 —— 启动时 browser/gpu/utility/renderer
             创建时间挤在 0.3s 内,只靠时间会错配到 GPU 进程。
     Returns:
-        每项 {pid, private_mb, ws_mb, created_at, renderer_id};取不到统计信息的进程被跳过。
+        每项 {pid, proc_type, private_mb, ws_mb, peak_ws_mb, peak_private_mb,
+        created_at, renderer_id};取不到统计信息的进程被跳过。
     """
     if not sys.platform == "win32":
         return []
@@ -285,10 +306,18 @@ def sample_webview_processes(renderers_only: bool = False) -> list[dict[str, Any
         if not stats:
             continue
         # 命令行解析稍贵,只在本应用的少量 WebView2 进程上做
-        renderer_id = _renderer_client_id(_cmdline(p["pid"]))
+        cmdline = _cmdline(p["pid"])
+        renderer_id = _renderer_client_id(cmdline)
         if renderers_only and renderer_id is None:
             continue
-        out.append({"pid": p["pid"], "renderer_id": renderer_id, **stats})
+        out.append(
+            {
+                "pid": p["pid"],
+                "renderer_id": renderer_id,
+                "proc_type": _proc_type(cmdline),
+                **stats,
+            }
+        )
     out.sort(key=lambda x: x["created_at"])
     return out
 
@@ -296,12 +325,16 @@ def sample_webview_processes(renderers_only: bool = False) -> list[dict[str, Any
 def attribute_window(procs: list[dict[str, Any]], born_at: float) -> dict[str, Any] | None:
     """按创建时间把某个窗口的页面对齐到它的 renderer 进程。
 
+    两级匹配:
+    1. 精确:页面加载时刻落在进程创建后 5s 内 —— 正常路径,置信度 high;
+    2. 退化:允许 10 分钟内的最近一个(窗口预热 / renderer 复用)—— confidence=low。
+       只在前一级完全落空时才用,避免把邻居窗口认成自己。
+
     Args:
         procs: sample_webview_processes(renderers_only=True) 的结果
         born_at: 窗口页面的 performance.timeOrigin 对应的 epoch 秒
     Returns:
-        该窗口的渲染进程 {pid, private_mb, ws_mb, created_at, renderer_id};
-        对齐失败返回 None。
+        该窗口的渲染进程(额外带 confidence 字段);对齐失败返回 None。
     """
     if not procs or born_at <= 0:
         return None
@@ -312,9 +345,25 @@ def attribute_window(procs: list[dict[str, Any]], born_at: float) -> dict[str, A
         if p.get("renderer_id") is not None
         and 0 <= born_at - p["created_at"] <= _BORN_TOLERANCE_S
     ]
-    if not near:
-        return None
-    return max(near, key=lambda p: p["private_mb"])
+    if near:
+        # 5s 窗口内若有多个候选,取**最接近**的而不是最大的 —— 取最大会让
+        # 同轮启动的邻居窗口互相冒充,日志里 native 数字就失去意义了。
+        best = min(near, key=lambda p: born_at - p["created_at"])
+        gap = born_at - best["created_at"]
+        # 页面 timeOrigin 只比 renderer 创建晚 10~300ms;过大的 gap 说明
+        # 真正那个进程已经不在了(窗口重载/进程被杀),只能算「猜中」
+        return {**best, "confidence": "high" if gap <= 0.6 else "medium"}
+
+    loose = [
+        p
+        for p in procs
+        if p.get("renderer_id") is not None
+        and 0 <= born_at - p["created_at"] <= _BORN_FALLBACK_S
+    ]
+    if loose:
+        best = min(loose, key=lambda p: born_at - p["created_at"])
+        return {**best, "confidence": "low"}
+    return None
 
 
 def total_private_mb() -> float:
@@ -324,3 +373,43 @@ def total_private_mb() -> float:
 
 def now_epoch() -> float:
     return time.time()
+
+
+# ---- 窗口 -> renderer pid 的归因缓存 ----
+# born_at 是页面加载时刻,同一窗口每次采样都一样,天然适合当键。
+# 为什么必须缓存:启动时多个 renderer 可能差不到 1s 创建,光看时间分不清
+# 「哪个是桌宠窗、哪个是聊天窗」;但同一个窗口只要认对一次,后面就一直认它,
+# 直到那个 pid 消失(窗口重载/进程被杀)。这样既消除了歧义,又比反复按时间
+# 猜更稳 —— 之前的「同轮邻居互相冒充」就是这么来的。
+_attributed: dict[float, int] = {}
+
+
+def attribute_cached(
+    procs: list[dict[str, Any]], born_at: float
+) -> dict[str, Any] | None:
+    """带缓存的归属:同一个 born_at 复用上次认定的 pid,但 pid 还活着才复用。
+
+    Args:
+        procs: sample_webview_processes(renderers_only=True) 的结果
+        born_at: 窗口页面的 performance.timeOrigin(epoch 秒)
+    Returns:
+        同 attribute_window,额外可能带 cached=True
+    """
+    if not procs or born_at <= 0:
+        return None
+    key = round(born_at, 3)
+    pid = _attributed.get(key)
+    if pid is not None:
+        for p in procs:
+            if p["pid"] == pid:
+                return {**p, "confidence": "cached", "cached": True}
+        # pid 不在了(窗口重载/进程被杀)—— 缓存作废,重新对齐
+        _attributed.pop(key, None)
+    me = attribute_window(procs, born_at)
+    if me is not None:
+        _attributed[key] = me["pid"]
+        # 窗口多了会无限涨;清掉最旧的(最多留 32 个,远超实际窗口数)
+        if len(_attributed) > 32:
+            for old in sorted(_attributed)[: len(_attributed) - 32]:
+                _attributed.pop(old, None)
+    return me

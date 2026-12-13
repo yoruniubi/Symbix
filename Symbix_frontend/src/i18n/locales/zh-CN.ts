@@ -31,6 +31,7 @@ export default {
     windowSetting: 'Symbix - 设置',
     journal: '手账',
     windowJournal: 'Symbix - 手账',
+    memoryGuard: '刚才有点卡,我先歇一下,马上回来~',
   },
 
   // ===== Message Artifacts (本轮产物卡片) =====

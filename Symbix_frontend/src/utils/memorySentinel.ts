@@ -80,6 +80,14 @@ export interface MemorySentinelOptions {
   tags?: () => string
   /** 从后端取本窗口原生内存(MB)的地址;留空则不看原生内存 */
   nativeUrl?: string
+  /** 后端内存暴涨探测端点(返回最近的 spike id);留空则不上报证据 */
+  spikeUrl?: string
+  /** 把本窗口的渲染遥测补进证据文件的地址 */
+  spikeTraceUrl?: string
+  /** 取最近一段渲染遥测(由页面提供,哨兵不认识 Pixi) */
+  getRenderTrace?: () => Record<string, unknown>
+  /** 遥测已成功上报后的清理回调 */
+  clearRenderTrace?: () => void
 }
 
 const SAMPLE_MS = 30_000
@@ -176,6 +184,10 @@ export function startMemorySentinel(opts: MemorySentinelOptions): () => void {
     reportUrl = '',
     tags,
     nativeUrl = '',
+    spikeUrl = '',
+    spikeTraceUrl = '',
+    getRenderTrace,
+    clearRenderTrace,
   } = opts
 
   let lastWarn = 0
@@ -183,6 +195,8 @@ export function startMemorySentinel(opts: MemorySentinelOptions): () => void {
   let lastReport = 0
   let warnedHeap = 0
   let warnedNative = 0
+  /** 已经上报过遥测的 spike id:同一场暴涨只补一次 */
+  let reportedSpike = ''
   // 重入保护:tick 现在要等一次本机 HTTP 往返,若慢于采样间隔会叠着跑
   let running = false
   // 本窗口页面加载的绝对时刻:原生内存归因靠它跟 renderer 进程创建时间对齐
@@ -255,11 +269,53 @@ export function startMemorySentinel(opts: MemorySentinelOptions): () => void {
         }
       }
     }
+
+    // —— 暴涨现场补录 ——
+    // 后端 1s 采样器负责落盘进程级证据,但「为什么涨」只有页面自己知道。
+    // 暴涨会自己回落且只持续几十秒,所以不能等越线才采:遥测一直在采,
+    // 这里只是把后端判定为暴涨的那段时间补进去。
+    await reportSpikeTrace()
+  }
+
+  /** 把渲染遥测补进后端刚记下的那场暴涨。 */
+  const reportSpikeTrace = async () => {
+    if (!spikeUrl || !spikeTraceUrl || !getRenderTrace) return
+    const spike = await fetchSpike(spikeUrl)
+    if (!spike || spike === reportedSpike) return
+    reportedSpike = spike
+    try {
+      await fetch(spikeTraceUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          spike_id: spike,
+          trace: { window: windowName, born_at: bornAt, ...getRenderTrace() },
+        }),
+      })
+      clearRenderTrace?.()
+    } catch {
+      // 证据补录失败不能影响哨兵本身
+    }
   }
 
   tick()
   const timer = window.setInterval(() => { void tick() }, intervalMs)
   return () => window.clearInterval(timer)
+}
+
+/** 取后端最近一次内存暴涨的 id;没有则返回空串。
+ *
+ * 走 GET 且失败静默:探测不能反过来制造噪音。
+ */
+async function fetchSpike(url: string): Promise<string> {
+  try {
+    const res = await fetch(url)
+    if (!res.ok) return ''
+    const data = (await res.json()) as { spike?: { id?: string } | null }
+    return data.spike?.id || ''
+  } catch {
+    return ''
+  }
 }
 
 /** 上报一条采样到后端日志。失败静默 —— 诊断功能不能反过来制造噪音。 */

@@ -247,8 +247,24 @@ async def lifespan(_app: FastAPI):
     except Exception as e:
         print(f"[display] watcher failed to start: {e}")
 
+    # 内存暴涨黑匣子:1s 采样 + 环形缓冲 + 越阈值自动落盘。
+    # 暴涨只持续几十秒且会自己回落,前端哨兵(30s 采样/5min 落日志)刚好跨过去;
+    # 这个采样器负责把证据留在 app_log_dir / <data_root>/logs 下
+    try:
+        from application.services import mem_spike
+
+        mem_spike.start()
+    except Exception as e:
+        print(f"[mem] spike recorder failed to start: {e}")
+
     yield
     _force_close_sse("lifespan")
+    try:
+        from application.services import mem_spike
+
+        mem_spike.stop()
+    except Exception:
+        pass
     try:
         stop_display_watcher()
     except Exception:

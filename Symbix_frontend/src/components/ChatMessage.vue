@@ -889,11 +889,11 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   min-width: 0;              /* flex 子项默认 min-width:auto,不放开就压不下去 */
-  max-width: 100%;           /* 子元素里的百分比 max-width 才有意义 */
-  /* 气泡与「本轮结果区」共用同一个宽度上限:之前气泡 78%/640、结果卡
-     72%/760,两者贴在一起时右边一直差一截,看起来别扭。改成一处定义、
-     两处引用 —— 子组件根节点会继承这个自定义属性。 */
-  --msg-max: min(78%, 640px);
+  /* 宽度上限只能写在这一层:它的 100% 相对 .message-row(已定宽)解析。
+     写进 .message-bubble 会变成自引用 —— 气泡的 % 要问父级宽度,而父级宽度
+     又由气泡内容撑开,Chrome 会解析成「自身宽度 × 78%」,气泡永远比文字窄
+     22%,短文本就每行只排一个字(竖排),文本越长基数越大才看着逐渐正常。 */
+  max-width: min(78%, 640px);
 }
 .message-content.assistant {
   align-items: flex-start;
@@ -925,9 +925,8 @@ onMounted(() => {
 /* ---- Bubble ---- */
 .message-bubble {
   min-width: 0;
-  max-width: var(--msg-max, min(78%, 640px));
-  /* 让 max-width 就是最终宽度(含 padding/border),否则气泡比卡片宽
-     24+2px —— 两者的 padding 不一样。 */
+  /* 100% 相对 .message-content 解析,那一层宽度已由上面封顶,不再自引用 */
+  max-width: 100%;
   box-sizing: border-box;
   padding: 8px 12px;              /* 原 12 18，减少内边距 */
   border-radius: var(--radius-md, 8px);
@@ -952,8 +951,8 @@ onMounted(() => {
 
 /* 有条产物卡时,气泡和卡片要「同宽」——短消息的气泡不能被卡片显成窄窄一条。
    两边都 stretch 到同一列宽(列宽由较宽的那个的 max-content 决定,再被
-   --msg-max 封顶),右边缘就齐了。只在本轮确有产物时才生效:无条件 stretch
-   会把只有 reasoning/steps 的普通气泡也拉宽。 */
+   .message-content 上的 max-width 封顶),右边缘就齐了。只在本轮确有产物时
+   才生效:无条件 stretch 会把只有 reasoning/steps 的普通气泡也拉宽。 */
 .message-content:has(.artifact-bar) > .message-bubble {
   align-self: stretch;
 }
@@ -1558,13 +1557,13 @@ onMounted(() => {
   margin-bottom: 8px;
   padding: 12px 14px;
   border-radius: var(--radius-md, 8px);
-  border: 1px solid rgba(87, 155, 252, 0.4);
-  background: rgba(87, 155, 252, 0.08);
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
 }
 
 .question-hint {
   font-size: 12px;
-  color: var(--accent-500, #579BFC);
+  color: var(--accent-500);
   margin-bottom: 6px;
   font-weight: 600;
 }
@@ -1592,7 +1591,7 @@ onMounted(() => {
 }
 
 .plan-block .question-hint {
-  color: var(--warning-500, #F6AD55);
+  color: var(--warning);
 }
 
 .plan-block .question-context {
@@ -1621,8 +1620,8 @@ onMounted(() => {
 }
 
 .q-option:hover {
-  background: rgba(87, 155, 252, 0.12);
-  border-color: rgba(87, 155, 252, 0.35);
+  background: var(--accent-soft-hover);
+  border-color: var(--accent-border);
 }
 
 .plan-block .q-option:hover {
@@ -1631,8 +1630,8 @@ onMounted(() => {
 }
 
 .q-option-picked {
-  background: rgba(87, 155, 252, 0.16);
-  border-color: rgba(87, 155, 252, 0.45);
+  background: var(--accent-soft-hover);
+  border-color: var(--accent-500);
 }
 
 .q-option-disabled {

@@ -4,7 +4,7 @@ import time
 from fastapi import APIRouter
 from pydantic import BaseModel
 
-from application.services import native_mem
+from application.services import native_mem, mem_spike
 
 router = APIRouter(prefix="/api/diagnostics", tags=["diagnostics"])
 
@@ -81,17 +81,25 @@ def native_mem_snapshot(born_at: float = 0.0) -> dict:
             {
                 "pid": p["pid"],
                 "renderer_id": p["renderer_id"],
+                "proc_type": p.get("proc_type"),
                 "private_mb": round(p["private_mb"], 1),
                 "ws_mb": round(p["ws_mb"], 1),
+                # 峰值不可回落:暴涨自己还回去后只有它还记得「涨过」
+                "peak_private_mb": round(p.get("peak_private_mb", 0), 1),
+                "peak_ws_mb": round(p.get("peak_ws_mb", 0), 1),
                 "created_at": round(p["created_at"], 1),
             }
             for p in procs
         ],
     }
     if born_at > 0:
-        me = native_mem.attribute_window(procs, born_at)
+        # 带缓存:同一窗口只要认对过一次就一直认它,直到那个 pid 消失。
+        # 启动时多个 renderer 可能差不到 1s 创建,裸时间对齐全靠猜。
+        me = native_mem.attribute_cached(procs, born_at)
         out["native_mb"] = round(me["private_mb"], 1) if me else 0.0
         out["pid"] = me["pid"] if me else 0
+        # confidence: high=cached/5s 内对齐; medium=时间差偏大; low=退化匹配
+        out["confidence"] = me.get("confidence") if me else None
     return out
 
 
@@ -105,3 +113,44 @@ def display_state() -> dict:
     from application.services.display_state import get_display_state
 
     return {"state": get_display_state()}
+
+
+@router.get("/mem-spike")
+def mem_spike_last() -> dict:
+    """最近一次内存暴涨。
+
+    前端渲染侧遥测(渲染帧数 vs 提交帧数、合成层数)只有前端看得到，
+    而后端 1s 采样器只能看到进程级数字。两边靠这个端点对齐：
+    前端轮询到这里有新暴涨，就把自己那段时间的遥测 POST 回 /mem-spike/trace。
+
+    Returns:
+        {spike: {id, at, trigger} | null}
+    """
+    return {"spike": mem_spike.last_spike()}
+
+
+class ClientTrace(BaseModel):
+    """前端在暴涨时段采到的渲染侧遥测。"""
+
+    spike_id: str = ""
+    # 这段时间的帧统计：提交了多少帧、rAF 来了多少帧、最长停顿
+    trace: dict = {}
+
+
+@router.post("/mem-spike/trace")
+def mem_spike_trace(payload: ClientTrace) -> dict:
+    """把前端遥测补进对应暴涨的证据文件。"""
+    ok = mem_spike.add_client_trace(payload.spike_id, payload.trace)
+    return {"ok": ok}
+
+
+@router.post("/mem-spike/dump")
+def mem_spike_dump() -> dict:
+    """手动落盘一份当前缓冲（排查时可以随时抓一手）。"""
+    return mem_spike.dump_now("manual")
+
+
+@router.get("/mem-spike/status")
+def mem_spike_status() -> dict:
+    """采样器当前状态（确认它在跑）。"""
+    return mem_spike.snapshot()

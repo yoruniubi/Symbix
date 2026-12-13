@@ -31,6 +31,7 @@ export default {
     windowSetting: 'Symbix - Settings',
     journal: 'Journal',
     windowJournal: 'Symbix - Journal',
+    memoryGuard: 'That got a bit heavy - let me rest a moment, back soon~',
   },
 
   // ===== Message Artifacts =====

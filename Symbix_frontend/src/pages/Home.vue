@@ -66,7 +66,8 @@
 
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted } from 'vue'
-import { startMemorySentinel } from '@/utils/memorySentinel'
+import { startMemorySentinel, nativeMBState } from '@/utils/memorySentinel'
+import { createRenderProbe, summarizeTrace } from '@/utils/renderProbe'
 import { installTickerResilience, type TickerResilienceHandle } from '../composables/useTickerResilience'
 import { useRouter } from 'vue-router'
 import { getCurrentWindow } from '@tauri-apps/api/window'
@@ -150,6 +151,12 @@ const FRAME_H = 208
 const getFrames = createPetFrameGetter(FRAME_W, FRAME_H)
 // Pixi 默认 ticker 是 60Hz;动画速度应以 ticker 频率为基准,否则会出现动作忽快忽慢。
 const TICKER_FPS = 60
+// 渲染帧率上限。桌宠动画本身只有 4.5~8 FPS,却按 60 FPS 向一个 280×260 的
+// 透明窗口提交(Win10 无硬 accel 时是走 GDI 合成),多出来的帧纯属浪费:
+// 实测暴涨速率 ~83MB/s 约等于“整窗合成表面 × 60fps”的量级。
+// 限到 15 FPS 留足够余量(高于最快的 8 FPS),实测渲染次数降到 1/4,
+// 而动画累计时间不变 —— Pixi 的 deltaTime 按真实耗时算,动作速度不受影响。
+const RENDER_MAX_FPS = 15
 // 按动作分级控制速度,避免统一降速后单帧停留太久。
 const STATE_FPS = {
   // idle 是持续循环的 6 帧动作;6 FPS 会让每一帧停留过久,看起来像卡顿。
@@ -199,10 +206,33 @@ let baseSource: TextureSource | null = null
  * 旧贴图就永久留在 Assets.cache 里,每切一次皮肤多留一整张图集。
  */
 let loadedAssetUrl: string | null = null
+// 渲染侧遥测(1s 一次,只存数字)。暴涨只持续几十秒,前端必须在那段时间
+// 就在采 —— 事后补采不到任何东西。
+const renderProbe = createRenderProbe(() => {
+  const canvas = canvasRef.value
+  return {
+    fps: app?.ticker.FPS ?? 0,
+    fallback: tickerGuard?.isFallback() ?? false,
+    renderGap: tickerGuard?.currentRenderGap() ?? 0,
+    paused: renderPaused || renderStopped,
+    canvasW: canvas?.width ?? 0,
+    canvasH: canvas?.height ?? 0,
+    dpr: window.devicePixelRatio || 1,
+    visible: document.visibilityState === 'visible',
+    state: currentState,
+    textures: sprite?.textures.length ?? 0,
+  }
+})
 // rAF 停摆兜底(桌宠窗被完全遮挡时 WebView2 会停投 rAF,导致动画冻住)
 let tickerGuard: TickerResilienceHandle | null = null
 /** 熄屏暂停中(display 事件驱动),采样里带 paused=1 便于排查 */
 let renderPaused = false
+/** 内存止血:渲染循环被关掉,等内存回落或用户重载后恢复 */
+let renderStopped = false
+/** 止血恢复定时器 */
+let memoryReliefTimer: ReturnType<typeof setTimeout> | null = null
+/** 遥测采样定时器停止函数 */
+let stopRenderProbe: (() => void) | null = null
 
 // ---- 熄屏渲染暂停(2026-12-01 内存爆炸修复) ----
 // 熄屏(连接待机)但系统未被完全挂起时(如有音频在播),60fps 渲染循环继续向
@@ -218,6 +248,8 @@ function suspendPetRender() {
 }
 
 function resumePetRender() {
+  // 内存止血期间不许任何 display 事件把渲染循环重新拉起来
+  if (renderStopped) return
   if (!renderPaused) return
   renderPaused = false
   Ticker.shared.start()
@@ -230,6 +262,64 @@ function applyDisplayState(state?: string) {
   if (state === 'off' || state === 'dimmed') suspendPetRender()
   else if (state === 'on') resumePetRender()
 }
+
+// ---- 内存止血 ----
+// 哨兵报原生内存越硬线时不再只 warn:直接把渲染循环关掉。
+// 桌宠是常驻窗口,重载会打断正在播的动作、重置位置,动静太大;但光 warn 又
+// 等于眼看着 4GB 级暴涨撞穿系统内存 —— 2026-12-13 峰值 4.25GB 时用户毫无感觉。
+//
+// 折中:先停渲染 (停的是循环不是窗口,宠物停在最后一帧不会消失),
+// 过 30s 再采一次原生内存:回落了就自己恢复 —— 实测那种暴涨 45s 就能自己
+// 还回去,永久停会让桌宠白白僵死;没回落就继续停着,并在气泡上提醒重启。
+const RELIEF_RECHECK_MS = 30_000
+/** 恢复阈值:低于原生软线才算真的回落了 */
+const RELIEF_RESUME_MB = 900
+
+function stopPetRenderForMemory(nativeMB: number): void {
+  if (renderStopped) {
+    // 已经在止血中,又越线了一次:重排一次复查,别让第一次的定时器过期后无人工
+    scheduleMemoryReliefCheck()
+    return
+  }
+  renderStopped = true
+  tickerGuard?.stop()
+  tickerGuard = null
+  Ticker.shared.stop()
+  app?.ticker.stop()
+  showBubble(t('home.memoryGuard'), 6000)
+  console.warn(`[pet] 内存过高(${nativeMB.toFixed(0)}MB),已停止渲染循环;30s 后复查`)
+  scheduleMemoryReliefCheck()
+}
+
+/** 安排一次“内存回落就恢复渲染”的复查。 */
+function scheduleMemoryReliefCheck(): void {
+  if (memoryReliefTimer) clearTimeout(memoryReliefTimer)
+  memoryReliefTimer = setTimeout(() => {
+    memoryReliefTimer = null
+    if (!renderStopped) return
+    // nativeMBState 由哨兵(10s 一次)持续刷新:这里只看它是否已经掉下来
+    const now = nativeMBState.value
+    if (now > 0 && now <= RELIEF_RESUME_MB) {
+      renderStopped = false
+      // 兜底守卫在止血时被 stop 掉了,重建一份;纹理/精灵都还在,不用重载图集
+      if (app) tickerGuard = installTickerResilience(app.ticker)
+      // 熄屏暂停可能和止血撞在一起:那种情况下不能把渲染循环重新拉起来,
+      // 否则黑屏中又开始全速喂帧,正好回到当初漏内存的老路。
+      // 重建的 guard 是全新的,得重新挂上暂停状态。
+      if (renderPaused) tickerGuard?.suspend()
+      else {
+        Ticker.shared.start()
+        app?.ticker.start()
+      }
+      console.info(`[pet] 内存已回落(${now.toFixed(0)}MB),恢复渲染循环`)
+    } else {
+      console.warn(`[pet] 内存仍高(${now.toFixed(0)}MB),继续停渲染;请重启 Symbix`)
+      // 没回落就继续盯着 —— 那种暴涨也会突然自己还回去
+      scheduleMemoryReliefCheck()
+    }
+  }, RELIEF_RECHECK_MS)
+}
+
 let currentState: PetState = 'idle'
 let actionStartTimer: ReturnType<typeof setTimeout> | null = null
 let actionSettleTimer: ReturnType<typeof setTimeout> | null = null
@@ -1341,6 +1431,9 @@ onMounted(async () => {
     resolution: window.devicePixelRatio || 1,
     autoDensity: true,
   })
+  // 限帧:桌面动画只需 4.5~8 FPS,按 60 FPS 向透明窗口提交纯属浪费,
+  // 也是「合成表面堆积」最快的路径。限到 15 FPS 渲染次数降到 1/4,动画不变。
+  app.ticker.maxFPS = RENDER_MAX_FPS
 
   // WebGL 上下文丢失守护:GPU 进程在系统内存压力下崩溃/重置时上下文会被逐出,
   // PIXI 只处理自己主动 force 的丢失(真实丢失不恢复),画布会永久黑掉 ——
@@ -1435,6 +1528,8 @@ onMounted(async () => {
   // 遮挡时 WebView2 会停止投递 rAF → Pixi ticker 停摆 → 动画卡住。装一层兜底:
   // 检测到停摆就手动按 60Hz 推进 ticker,帧回来了再交还浏览器。
   tickerGuard = installTickerResilience(app.ticker)
+  // 渲染遥测:暴涨现场只能在这几十秒里采到,提前开着
+  stopRenderProbe = renderProbe.start()
 
   // 订阅后端 emit_pet_action → SSE,驱动远程动作(建连时会同步一次显示状态)
   void connectPetEvents()
@@ -1535,7 +1630,9 @@ onMounted(async () => {
 })
 
 // 桌宠窗是常驻的,同样只在这里装哨兵。它不自动重载 —— 重载会打断
-// 正在播的动作、把桌宠位置重置,动静太大;只让用户知道该重启了。
+// 正在播的动作、把桌宠位置重置,动静太大;但越硬线时要真动手(停渲染保命),
+// 否则 4GB 级暴涨会直接撞穿系统内存 —— 2026-12-13 就发生过:峰值 4.25GB
+// 但哨兵只会 console.warn,用户毫无感觉。
 let stopMemorySentinel: (() => void) | null = null
 onMounted(() => {
   stopMemorySentinel = startMemorySentinel({
@@ -1543,23 +1640,41 @@ onMounted(() => {
     autoReload: false,
     reportUrl: `${BACKEND_URL}/api/diagnostics/client-memory`,
     // 原生内存:JS 堆永远几十 MB,真正涨到 GB 级的是 renderer 私有提交。
-    // home 不自动重载(会打断动作/重置位置),所以这里只拿数字给日志用。
     nativeUrl: `${BACKEND_URL}/api/diagnostics/native-mem`,
+    // 采样加快到 10s:原生暴涨只持续几十秒,30s 一次会整段跨过去
+    // (2026-12-13 那次 4.25GB 就是这样变成“从没发生过”的)
+    intervalMs: 10_000,
+    // 暴涨时才采得到现场:后端 1s 采样器会落盘证据,前端负责把那段渲染
+    // 遥测补进去 —— 两边的数字只有时间轴对上才能定案。
+    spikeUrl: `${BACKEND_URL}/api/diagnostics/mem-spike`,
+    spikeTraceUrl: `${BACKEND_URL}/api/diagnostics/mem-spike/trace`,
+    getRenderTrace: () => summarizeTrace(renderProbe.snapshot()),
+    clearRenderTrace: () => renderProbe.clear(),
     // rAF 兜底激活中带 fallback=1;熄屏暂停中带 paused=1,便于日志指认
     tags: () => {
       const parts: string[] = []
       if (renderPaused) parts.push('paused=1')
+      if (renderStopped) parts.push('stopped=1')
       if (tickerGuard?.isFallback()) parts.push('fallback=1')
       return parts.join(' ')
     },
     onWarn: () => console.warn('[mem] home 窗口内存偏高,建议重启 Symbix'),
-    onHard: () => console.warn('[mem] home 窗口内存过高,请重启 Symbix'),
+    onHard: (sample) => {
+      console.warn('[mem] home 窗口内存过高,停止渲染自保')
+      stopPetRenderForMemory(sample.nativeMB ?? 0)
+    },
   })
 })
 
 onUnmounted(() => {
   stopMemorySentinel?.()
   stopMemorySentinel = null
+  stopRenderProbe?.()
+  stopRenderProbe = null
+  if (memoryReliefTimer) {
+    clearTimeout(memoryReliefTimer)
+    memoryReliefTimer = null
+  }
   if (patrolTimer) {
     clearTimeout(patrolTimer)
     patrolTimer = null

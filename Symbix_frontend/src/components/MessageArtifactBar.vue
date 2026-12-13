@@ -217,9 +217,9 @@ function iconPaths(kind: ArtifactKind): string[] {
 
 <style scoped>
 .artifact-bar {
-  /* 宽度上限跟气泡走(父消息 .message-content 上的 --msg-max),
-     否则气泡宽 640、卡片宽 760,上下贴在一起右边差一截。 */
-  max-width: var(--msg-max, min(78%, 640px));
+  /* 宽度上限已上提到父级 .message-content,这里跟气泡一样用 100% ——
+     直接写百分比会和气泡早期一样变成自引用(父宽由此元素撑开)。 */
+  max-width: 100%;
   /* 气泡是 border-box,卡片也得是,否则 padding+边框会把卡片顶宽 2px。 */
   box-sizing: border-box;
   /* 跟气泡同宽:两者都 align-self:stretch,但被同一个 max-width 封顶。
