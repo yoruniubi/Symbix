@@ -125,11 +125,21 @@ def _dump(spike: dict[str, Any]) -> Path:
     with _lock:
         frames = list(_ring)
         traces = _client_traces.get(spike["id"], [])
+    # 关键补充:总量曲线只能告诉你「涨到 4GB」,分不清是「一整块 4GB 的巨型
+    # 分配」还是「几百万个 500KB 的小块」。地址空间分桶一采就能定案。
+    pid = spike.get("trigger", {}).get("pid")
+    va = None
+    if pid:
+        try:
+            va = native_mem.va_map(int(pid))
+        except Exception as e:
+            va = {"error": str(e)}
     payload = {
         "id": spike["id"],
         "at": spike["at"],
         "trigger": spike["trigger"],
         "sample_interval_s": _SAMPLE_S,
+        "va_map": va,
         "frames": frames,
         "client_traces": traces,
     }

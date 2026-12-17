@@ -39,12 +39,30 @@ export interface RenderTelemetry {
 const PROBE_MS = 1000
 /** 缓冲长度:180 条 = 3 分钟上下文 */
 const RING = 180
+/** 事件缓冲长度 */
+const EVENT_RING = 200
+
+/** 一次离散事件(状态切换 / 换肤 / 建窗 ...)。
+ * 帧遥测只能看到「1s 内发生了什么」,但暴涨往往是一两个具体动作引发的,
+ * 必须知道那一秒里到底调了什么。 */
+export interface RenderEvent {
+  /** 相对页面加载的秒数 */
+  t: number
+  /** 事件类型 */
+  kind: string
+  /** 附带上文(状态名/路径/事件类型) */
+  detail?: string
+}
 
 export interface RenderProbe {
   /** 开始 1s 采样;返回停止函数 */
   start: () => () => void
   /** 取最近一段遥测快照(不消费) */
   snapshot: () => RenderTelemetry[]
+  /** 记一个离散事件(与帧遥测同一时间基准) */
+  mark: (kind: string, detail?: string) => void
+  /** 取最近一段事件快照 */
+  events: () => RenderEvent[]
   /** 清空缓冲(把一段证据发走之后调) */
   clear: () => void
 }
@@ -61,15 +79,14 @@ export function createRenderProbe(
   collect: () => Omit<RenderTelemetry, 't'>,
 ): RenderProbe {
   const ring: RenderTelemetry[] = []
+  const evRing: RenderEvent[] = []
   let timer: ReturnType<typeof setInterval> | null = null
   const t0 = performance.now()
+  const rel = () => +((performance.now() - t0) / 1000).toFixed(2)
 
   const push = () => {
     try {
-      ring.push({
-        t: +((performance.now() - t0) / 1000).toFixed(2),
-        ...collect(),
-      })
+      ring.push({ t: rel(), ...collect() })
       // 固定窗口,不用 shift 的 O(n):超出就整体截断
       if (ring.length > RING) ring.splice(0, ring.length - RING)
     } catch {
@@ -90,14 +107,27 @@ export function createRenderProbe(
       }
     },
     snapshot: () => ring.slice(),
+    mark(kind: string, detail?: string) {
+      try {
+        evRing.push({ t: rel(), kind, detail })
+        if (evRing.length > EVENT_RING) evRing.splice(0, evRing.length - EVENT_RING)
+      } catch {
+        // 同上
+      }
+    },
+    events: () => evRing.slice(),
     clear() {
       ring.length = 0
+      evRing.length = 0
     },
   }
 }
 
 /** 把一段遥测压成紧凑摘要:证据文件里最有用的是峰值,不必存 180 行原始数据。 */
-export function summarizeTrace(frames: RenderTelemetry[]): Record<string, unknown> {
+export function summarizeTrace(
+  frames: RenderTelemetry[],
+  events: RenderEvent[] = [],
+): Record<string, unknown> {
   if (frames.length === 0) return { frames: 0 }
   let maxFps = 0
   let minFps = Number.POSITIVE_INFINITY
@@ -132,5 +162,7 @@ export function summarizeTrace(frames: RenderTelemetry[]): Record<string, unknow
     textures: last.textures,
     // 原始序列保留尾部 60 条:暴涨前后的形状比统计量更能说话
     tail: frames.slice(-60),
+    // 离散事件:那一秒到底调了什么
+    events: events.slice(-120),
   }
 }

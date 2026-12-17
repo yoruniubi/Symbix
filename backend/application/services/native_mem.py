@@ -137,6 +137,114 @@ if sys.platform == "win32":
                 return tok.split("=", 1)[1] or "unknown"
         return "browser"
 
+    # ── 虚拟地址空间分桶 ──
+    # GetProcessMemoryInfo 只给总量,分不清「一整块 4GB」和「几百万个 500KB 小块」,
+    # 而这两种形状指向完全不同的原因:前者是失控的单个缓冲区,后者是每帧/每次
+    # 事件堆下来的表面。VirtualQueryEx 走一遍地址空间就能分开,纯 ctypes 零依赖。
+    _MEM_COMMIT = 0x1000
+    _MEM_PRIVATE = 0x20000
+    _MEM_MAPPED = 0x40000
+    _MEM_IMAGE = 0x1000000
+    # 用户态上限(64 位进程可用到 0x7FFF_FFFF_FFFF,留点余量)
+    _VA_LIMIT = 0x7FFFFFFF0000
+    _VA_MAX_REGIONS = 4_000_000
+
+    class _MEMORY_BASIC_INFORMATION64(ctypes.Structure):
+        _fields_ = [
+            ("BaseAddress", ctypes.c_ulonglong),
+            ("AllocationBase", ctypes.c_ulonglong),
+            ("AllocationProtect", _wt.DWORD),
+            ("__alignment1", _wt.DWORD),
+            ("RegionSize", ctypes.c_ulonglong),
+            ("State", _wt.DWORD),
+            ("Protect", _wt.DWORD),
+            ("Type", _wt.DWORD),
+            ("__alignment2", _wt.DWORD),
+        ]
+
+    _kernel32.VirtualQueryEx.argtypes = [
+        _wt.HANDLE,
+        ctypes.c_void_p,
+        ctypes.POINTER(_MEMORY_BASIC_INFORMATION64),
+        ctypes.c_size_t,
+    ]
+    _kernel32.VirtualQueryEx.restype = ctypes.c_size_t
+
+    def va_map(pid: int, top_n: int = 10) -> dict[str, Any]:
+        """把一个进程的提交内存按「单块大小」分桶。
+
+        Args:
+            pid: 目标进程
+            top_n: 返回前 N 大区块
+        Returns:
+            {total_mb, regions, type_mb, buckets, biggest};取不到时 {"error": ...}
+        """
+        handle = _kernel32.OpenProcess(
+            _PROCESS_QUERY_LIMITED_INFORMATION | _PROCESS_VM_READ, False, pid
+        )
+        if not handle:
+            return {"error": f"OpenProcess failed err={ctypes.get_last_error()}"}
+        mbi = _MEMORY_BASIC_INFORMATION64()
+        size_mbi = ctypes.sizeof(mbi)
+        addr = 0
+        total = 0.0
+        count = 0
+        type_mb: dict[str, float] = {}
+        # 桶:(类型, 大小档) → [块数, 总 MB]
+        buckets: dict[str, list[float]] = {}
+        biggest: list[tuple[float, int, int, int]] = []
+        type_names = {_MEM_PRIVATE: "private", _MEM_MAPPED: "mapped", _MEM_IMAGE: "image"}
+        try:
+            while addr < _VA_LIMIT and count < _VA_MAX_REGIONS:
+                got = _kernel32.VirtualQueryEx(
+                    handle, ctypes.c_void_p(addr), ctypes.byref(mbi), size_mbi
+                )
+                if not got:
+                    break
+                span = mbi.RegionSize
+                if span == 0:
+                    break
+                if mbi.State == _MEM_COMMIT:
+                    mb = span / 1048576.0
+                    total += mb
+                    count += 1
+                    tname = type_names.get(mbi.Type, str(mbi.Type))
+                    type_mb[tname] = type_mb.get(tname, 0.0) + mb
+                    band = (
+                        ">=64MB" if mb >= 64
+                        else "1-64MB" if mb >= 1
+                        else "64KB-1MB" if mb >= 0.0625
+                        else "<64KB"
+                    )
+                    b = buckets.setdefault(f"{tname}/{band}", [0, 0.0])
+                    b[0] += 1
+                    b[1] += mb
+                    if len(biggest) < 64 or mb > biggest[-1][0]:
+                        biggest.append((mb, mbi.Type, mbi.Protect, mbi.BaseAddress))
+                        biggest.sort(reverse=True)
+                        del biggest[top_n:]
+                addr += span
+        except Exception as exc:  # 进程正在退出时会中途失败
+            return {"error": f"{exc!r}", "total_mb": round(total, 1), "regions": count}
+        finally:
+            _kernel32.CloseHandle(handle)
+        return {
+            "total_mb": round(total, 1),
+            "regions": count,
+            "truncated": count >= _VA_MAX_REGIONS,
+            "type_mb": {k: round(v, 1) for k, v in type_mb.items()},
+            "buckets": {k: {"n": int(v[0]), "mb": round(v[1], 1)} for k, v in buckets.items()},
+            "biggest": [
+                {
+                    "mb": round(mb, 2),
+                    "type": type_names.get(t, str(t)),
+                    "protect": hex(p),
+                    "base": hex(a),
+                }
+                for mb, t, p, a in biggest
+            ],
+        }
+
     def _renderer_client_id(cmdline: str) -> int | None:
         """取 --renderer-client-id;不是 renderer 进程返回 None。"""
         if _RENDERER_TAG not in cmdline:
@@ -231,6 +339,10 @@ else:  # pragma: no cover - 非 Windows 平台直接空实现
 
     def _proc_type(cmdline: str) -> str:
         return "unknown"
+
+    def va_map(pid: int, top_n: int = 10) -> dict[str, Any]:
+        """非 Windows 平台占位。"""
+        return {"error": "unsupported platform"}
 
 
 def _our_root_pids(procs: list[dict[str, Any]]) -> set[int]:

@@ -628,10 +628,48 @@ watch(() => settings.value.model, (newModel) => {
   if (newModel) currentModel.value = newModel
 }, { immediate: true })
 
-// 自动持久化 sessions 到 localStorage
+// 自动持久化 sessions 到 localStorage。
+//
+// 两个坑叠在一起,曾把 home 窗拖到 4GB 以上(VA 分桶实测 5000+ 个 1.8MB 块):
+// 1) 这是 deep watch。流式期间每个 delta 都会改 msg.content → 每个 delta 触发一次
+//    JSON.stringify(整份会话列表)。长会话(带 steps / 网页 HTML 结果)一份就 1.8MB,
+//    上游慢输出时能到十几次/秒,纯分配 20MB+/s。
+// 2) localStorage 同源跨窗口共享。每次 setItem,Chromium 都要把新值作为
+//    StorageEvent.newValue 广播给同源的其他 webview —— home 窗注册了 storage
+//    监听,于是它什么都没干,却被塞进一串 1.8MB 的字符串。
+// 所以这里改成:debounce + 流式期间不落盘,一轮结束再统一写一次。
+const PERSIST_DEBOUNCE_MS = 1200
+/** 流式期间最长不落盘时间:一轮跑几分钟时万一崩了也不至于丢光 */
+const PERSIST_MAX_WAIT_MS = 15_000
+let persistTimer: ReturnType<typeof setTimeout> | null = null
+let lastPersistAt = Date.now()
+
+function cancelPendingPersist() {
+  if (persistTimer !== null) {
+    clearTimeout(persistTimer)
+    persistTimer = null
+  }
+}
+
 watch(sessions, () => {
-  persistSessions()
+  cancelPendingPersist()
+  persistTimer = setTimeout(() => {
+    persistTimer = null
+    // 还在流式:只有距上次落盘超过 PERSIST_MAX_WAIT_MS 才真的写
+    if (loading.value && Date.now() - lastPersistAt < PERSIST_MAX_WAIT_MS) return
+    lastPersistAt = Date.now()
+    persistSessions()
+  }, PERSIST_DEBOUNCE_MS)
 }, { deep: true })
+
+// 流式结束时立刻补一次,不等 debounce
+watch(loading, (now, before) => {
+  if (before && !now) {
+    cancelPendingPersist()
+    lastPersistAt = Date.now()
+    persistSessions()
+  }
+})
 
 onMounted(async () => {
   loadSettings()
@@ -768,6 +806,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  cancelPendingPersist()
   stopMemorySentinel?.()
   stopMemorySentinel = null
   if (mcpCheckTimer) {

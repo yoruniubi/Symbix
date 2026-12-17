@@ -136,10 +136,66 @@ function loadPersistedSessions(): Session[] {
  */
 const persistError = ref<string>('')
 
+/**
+ * 持久化软预算(字符)。
+ *
+ * localStorage 上限约 5M(Chromium 按 UTF-16 算,2 字节/字符),一份长会话
+ * 带 steps/result 实测能到 1.8M 字符。以前是「有多少写多少,写爆了才 catch」——
+ * 一旦撞线就是整份写不进去,用户看到的是「历史突然没了」。
+ * 现在超预算先降级再写:宁可丢点细节,也别整份丢。
+ */
+const PERSIST_BUDGET_CHARS = 2_000_000
+
+/** 降级一档:把步骤 result 正文换成占位(完整历史后端还有一份)。 */
+function stripStepResults(list: Session[]): Session[] {
+  return list.map((s) => ({
+    ...s,
+    messages: (s.messages || []).map((m) => {
+      if (!m?.steps?.length) return m
+      return {
+        ...m,
+        steps: m.steps.map((st) =>
+          typeof st?.result === 'string' && st.result.length > 120
+            ? { ...st, result: `... [结果正文未持久化,原 ${st.result.length} 字]` }
+            : st,
+        ),
+      }
+    }),
+  }))
+}
+
+/** 降级二档:从最老的会话开始丢,直到能塞进预算(至少留最新的一个)。 */
+function dropOldestUntilFits(list: Session[]): Session[] {
+  const kept: Session[] = []
+  let size = 2
+  for (let i = list.length - 1; i >= 0; i--) {
+    const one = JSON.stringify(list[i]).length + 1
+    // 只留一个时即使超预算也要留,否则历史会彻底空白
+    if (kept.length && size + one > PERSIST_BUDGET_CHARS) break
+    kept.unshift(list[i])
+    size += one
+  }
+  return kept
+}
+
 function saveSessionsToLocal(sessions: Session[]) {
   try {
-    localStorage.setItem(CHAT_STORE_KEY, JSON.stringify(sessions))
+    let payload = JSON.stringify(sessions)
+    let degrade = ''
+    if (payload.length > PERSIST_BUDGET_CHARS) {
+      const noResults = stripStepResults(sessions)
+      payload = JSON.stringify(noResults)
+      degrade = 'results'
+      if (payload.length > PERSIST_BUDGET_CHARS) {
+        payload = JSON.stringify(dropOldestUntilFits(noResults))
+        degrade = 'sessions'
+      }
+    }
+    localStorage.setItem(CHAT_STORE_KEY, payload)
     persistError.value = ''
+    if (degrade) {
+      console.warn(`[chat] 会话持久化已降级(${degrade}),${payload.length} 字符`)
+    }
   } catch (e) {
     persistError.value = e instanceof Error ? e.message : String(e)
     console.error('[chat] 会话持久化失败(localStorage 可能已满):', e)
@@ -147,7 +203,18 @@ function saveSessionsToLocal(sessions: Session[]) {
 }
 
 const messages = ref<Message[]>([])
-const sessions = ref<Session[]>(loadPersistedSessions())
+// 惰性加载:路由是静态 import 的,ChatWindow 一被引入就会跑模块顶层。
+// 把 loadPersistedSessions() 提到顶层意味着 home / 弹幕 / 设置窗
+// 启动时都白解析一份完整会话列表(长会话下 JSON.parse 出来的对象
+// 比原字符串还大好几倍),而这些窗口压根用不到。
+const sessions = ref<Session[]>([])
+let sessionsLoaded = false
+
+function ensureSessionsLoaded() {
+  if (sessionsLoaded) return
+  sessionsLoaded = true
+  sessions.value = loadPersistedSessions()
+}
 
 function loadPersistedActiveId(): string | null {
   try {
@@ -217,6 +284,8 @@ export function mapBackendSteps(
 }
 
 export function useChatStore() {
+  ensureSessionsLoaded()
+
   function persistSessions() {
     saveSessionsToLocal(sessions.value)
   }

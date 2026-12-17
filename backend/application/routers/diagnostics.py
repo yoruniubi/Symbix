@@ -152,5 +152,20 @@ def mem_spike_dump() -> dict:
 
 @router.get("/mem-spike/status")
 def mem_spike_status() -> dict:
-    """采样器当前状态（确认它在跑）。"""
+    """采样器当前状态(确认它在跑)。"""
     return mem_spike.snapshot()
+
+
+@router.get("/va-map")
+def va_map(pid: int) -> dict:
+    """把指定进程的提交内存按单块大小分桶。
+
+    用途:总量曲线分不清「一整块几 GB 的失控缓冲区」和「几百万个几百 KB
+    的表面堆积」—— 这两种形状的修法完全不同,这里一采就能定案。
+
+    Args:
+        pid: 目标进程(先调 /native-mem 拿 renderer pid)
+    Returns:
+        {total_mb, regions, type_mb, buckets, biggest}
+    """
+    return native_mem.va_map(pid)
