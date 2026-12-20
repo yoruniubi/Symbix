@@ -228,7 +228,7 @@ import { feedSpeechSentence, flushSpeechSentence, replaySpeak, speakStart, stopS
 import { useReadAloud } from '@/composables/useReadAloud'
 import { emit as emitTauri } from '@tauri-apps/api/event'
 import { listen as listenTauri } from '@tauri-apps/api/event'
-const { messages, sessions, activeSessionId, persistError, persistSessions, getActiveSession } = useChatStore()
+const { messages, sessions, hydrated, hydrateSessions, activeSessionId, persistError, persistSessions, getActiveSession } = useChatStore()
 /** 只有最近这么多条消息加载图片预览;更早的关掉,避免几百个 Blob 常驻内存 */
 const PREVIEW_TAIL = 16
 
@@ -652,6 +652,8 @@ function cancelPendingPersist() {
 }
 
 watch(sessions, () => {
+  // 会话还没从 IndexedDB 读回来:此时的 sessions 是空数组,写盘会把历史冲掉
+  if (!hydrated.value) return
   cancelPendingPersist()
   persistTimer = setTimeout(() => {
     persistTimer = null
@@ -667,7 +669,8 @@ watch(loading, (now, before) => {
   if (before && !now) {
     cancelPendingPersist()
     lastPersistAt = Date.now()
-    persistSessions()
+    // 会话还没读回来时写盘会把历史冲掉
+    if (hydrated.value) persistSessions()
   }
 })
 
@@ -679,6 +682,10 @@ onMounted(async () => {
   // 桌宠主窗(280x260 透明)和弹幕窗不参与
   void startupCheck()
   currentModel.value = settings.value.model || 'gpt-4o-mini'
+
+  // 会话内容存在 IndexedDB,读回来是异步的 —— 必须先等它,否则下面
+  // 挑会话时 sessions 还是空的,冷启动会看到空历史。
+  await hydrateSessions()
 
   // 冷启动 / 窗口重建后 messages 是空的,恢复上次正在看的那个会话。
   // activeSessionId 已落盘,但会话可能被删了 —— 那种情况清掉它(否则之后发消息

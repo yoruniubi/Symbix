@@ -212,6 +212,16 @@ class TokenStore:
                 del self._data[server_id]
                 self._save()
 
+    def get_client_info_sync(self, server_id: str) -> dict | None:
+        """读取已注册的 client 信息(含 redirect_uris)。"""
+        with self._lock:
+            ns = self._data.get(server_id)
+            if isinstance(ns, dict):
+                ci = ns.get("client_info")
+                if isinstance(ci, dict):
+                    return dict(ci)
+        return None
+
     def clear_client_info(self, server_id: str):
         """清除 client 注册信息(仅保留 token)。
 
@@ -507,11 +517,24 @@ def ensure_oauth_token(
     if on_status:
         on_status("starting")
 
+    # 优先复用上次注册时用的回调端口:redirect_uri 一变,旧 client 就作废,
+    # 只能清掉 client_info 重新动态注册,连带已存 token 一起失效 —— 于是每次
+    # 启动都要重新走一遗浏览器授权。这台机器 38577 常被系统保留端口段占住,
+    # 第一次落到随机端口后就该一直用那个端口,而不是每次重新洗牌。
+    preferred_port = callback_port
+    try:
+        info = token_store.get_client_info_sync(server_id)
+        for _u in (info or {}).get("redirect_uris") or []:
+            _p = urlparse(str(_u)).port
+            if _p:
+                preferred_port = _p
+                break
+    except Exception:
+        pass
     # 首选端口绑不上就往上找(见 find_available_callback_port 的注释)。
-    # 命中系统保留端口段的机器上,38577 大概率不可用。
-    actual_port, is_preferred = find_available_callback_port(callback_port)
-    if actual_port != callback_port:
-        print(f"[MCP OAuth] 回调端口 {callback_port} 不可用,改用 {actual_port}")
+    actual_port, is_preferred = find_available_callback_port(preferred_port)
+    if actual_port != preferred_port:
+        print(f"[MCP OAuth] 回调端口 {preferred_port} 不可用,改用 {actual_port}")
 
     handler = OAuthBrowserHandler(
         callback_port=actual_port, timeout_seconds=timeout_seconds, no_browser=no_browser
@@ -548,12 +571,21 @@ def ensure_oauth_token(
             ) as client:
                 if on_status:
                     on_status("authorizing")
-                resp = await client.get(url)
+                # 必须用 stream():MCP 的 streamable-HTTP 端点对 GET 回的是
+                # 一条永不结束的 SSE 流(200 + text/event-stream)。用
+                # client.get() 会把响应体读完才返回,而服务端会一直推心跳,
+                # 读超时每次都被重置 —— 于是这里永远不返回,把整个 MCP
+                # 初始化线程卡死(token 有效时才发作,所以表现为「突然」)。
+                # 我们只要状态码来判断授权是否生效,拿到响应头就够了。
+                async with client.stream("GET", url) as resp:
+                    status = resp.status_code
+                    body_head = ""
+                    if status == 401:
+                        raw = await resp.aread()
+                        body_head = raw[:200].decode("utf-8", "replace")
                 # 若最终仍 401,说明授权未让服务放行(可能 scope 不足等)
-                if resp.status_code == 401:
-                    raise RuntimeError(
-                        f"OAuth 授权后服务仍返回 401: {resp.text[:200]}"
-                    )
+                if status == 401:
+                    raise RuntimeError(f"OAuth 授权后服务仍返回 401: {body_head}")
                 # 读回 token(provider 内部已 set 到 storage)
                 tok = token_store.get_tokens_sync(server_id)
                 if tok:
@@ -563,7 +595,14 @@ def ensure_oauth_token(
         loop = asyncio.new_event_loop()
         try:
             asyncio.set_event_loop(loop)
-            return loop.run_until_complete(_inner())
+            # 硬上限兜底:任何一步卡住都不能拖死调用方
+            # (MCP 启动/面板授权都走这条路径,卡住 = 整个 MCP 不可用)
+            return loop.run_until_complete(
+                asyncio.wait_for(_inner(), timeout=timeout_seconds + 30)
+            )
+        except asyncio.TimeoutError:
+            print(f"[MCP OAuth] 授权流程超过 {timeout_seconds + 30}s 未完成,已放弃")
+            raise RuntimeError(f"OAuth 流程超时({timeout_seconds + 30}s)")
         finally:
             try:
                 loop.close()

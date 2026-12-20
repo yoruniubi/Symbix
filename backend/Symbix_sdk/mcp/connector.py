@@ -695,7 +695,12 @@ class McpRemoteClient:
                     return False
                 event_name = "message"
                 data_lines: List[str] = []
+                # 硬截止:SSE 服务端会持续推 `: ping` 心跳,每次心跳都会重置
+                # 读超时,只看 timeout= 的话可能永远退不出这个循环。
+                deadline = time.monotonic() + 20.0
                 for raw in resp.iter_lines():
+                    if time.monotonic() > deadline:
+                        break
                     if raw is None:
                         continue
                     line = raw.strip("\r")

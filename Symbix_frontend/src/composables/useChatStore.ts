@@ -110,18 +110,109 @@ const CHAT_STORE_KEY = 'symbix_chat_sessions'
 /** 当前会话 id 也要落盘:否则 webview 一重载就回到 null,聊天区空白而侧栏还在 */
 const CHAT_ACTIVE_KEY = 'symbix_active_session'
 
+/**
+ * 会话内容的落盘介质:IndexedDB(而不是 localStorage)。
+ *
+ * 为什么必须换:localStorage 每次写入,Chromium 都会把 `newValue` 广播给同源
+ * 所有 webview(StorageEvent)。home / 弹幕 / 设置窗压根不用会话数据,却要各自
+ * 新分配一份 1.8MB 的字符串 —— 上游慢输出时一轮里要写十几次,V8
+ * LargeObjectSpace 被这些一次性大字符串灌满,renderer 内存脉冲式冲到 GB 级。
+ * IndexedDB 的写入既不跨窗口广播,也没有 5MB 上限,还是异步落盘不阻塞主线程。
+ */
+const IDB_NAME = 'symbix_chat'
+const IDB_VERSION = 1
+const IDB_SESSIONS = 'sessions'
+/** 迁移标记:'1' = 旧 localStorage 数据已经搬进 IDB,不必再搬 */
+const IDB_MIGRATED_KEY = 'symbix_chat_idb_migrated'
+
+/** 落盘的会话记录:多存一个序号,IDB 按主键排序读回来,靠它还原「新→旧」顺序 */
+type StoredSession = Session & { _seq?: number }
+
+let dbPromise: Promise<IDBDatabase> | null = null
+
+function openDb(): Promise<IDBDatabase> {
+  if (dbPromise) return dbPromise
+  const p = new Promise<IDBDatabase>((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') {
+      reject(new Error('IndexedDB 不可用'))
+      return
+    }
+    const req = indexedDB.open(IDB_NAME, IDB_VERSION)
+    req.onupgradeneeded = () => {
+      const db = req.result
+      if (!db.objectStoreNames.contains(IDB_SESSIONS)) {
+        db.createObjectStore(IDB_SESSIONS, { keyPath: 'id' })
+      }
+    }
+    req.onsuccess = () => resolve(req.result)
+    req.onerror = () => reject(req.error || new Error('IndexedDB 打开失败'))
+    req.onblocked = () => reject(new Error('IndexedDB 被其它窗口占用'))
+  })
+  dbPromise = p
+  // 打开失败不要把失败的 promise 永久缓存住(下次还可能成功)
+  p.catch(() => { dbPromise = null })
+  return p
+}
+
+/** 等事务真正 commit(而不是等单条请求 success)。 */
+function txDone(tx: IDBTransaction): Promise<void> {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve()
+    tx.onerror = () => reject(tx.error || new Error('IndexedDB 事务失败'))
+    tx.onabort = () => reject(tx.error || new Error('IndexedDB 事务被中止'))
+  })
+}
+
+async function idbReadAll(): Promise<Session[]> {
+  const db = await openDb()
+  const tx = db.transaction(IDB_SESSIONS, 'readonly')
+  const req = tx.objectStore(IDB_SESSIONS).getAll()
+  const rows = await new Promise<StoredSession[]>((resolve, reject) => {
+    req.onsuccess = () => resolve((req.result as StoredSession[]) || [])
+    req.onerror = () => reject(req.error || new Error('读取会话失败'))
+  })
+  // IDB 按主键(id)排序返回,顺序是乱的,得靠 _seq 还原
+  rows.sort((a, b) => (a._seq ?? 0) - (b._seq ?? 0))
+  return rows.map((s) => {
+    const { _seq, ...rest } = s
+    return normalizeSession(rest)
+  })
+}
+
+async function idbWriteAll(list: Session[]): Promise<void> {
+  const db = await openDb()
+  const tx = db.transaction(IDB_SESSIONS, 'readwrite')
+  const store = tx.objectStore(IDB_SESSIONS)
+  // 先清再写:被删掉的会话不会「删了又回来」
+  store.clear()
+  list.forEach((s, i) => store.put({ ...s, _seq: i }))
+  await txDone(tx)
+}
+
+async function idbClear(): Promise<void> {
+  const db = await openDb()
+  const tx = db.transaction(IDB_SESSIONS, 'readwrite')
+  tx.objectStore(IDB_SESSIONS).clear()
+  await txDone(tx)
+}
+
+/** 补齐旧数据缺的字段(没有 id 的补 UUID)。 */
+function normalizeSession(s: any): Session {
+  return {
+    ...s,
+    id: s?.id || crypto.randomUUID(),
+    title: s?.title || '新对话',
+    messages: s?.messages || [],
+    titleGenerated: !!s?.titleGenerated,
+  }
+}
+
 function loadPersistedSessions(): Session[] {
   try {
     const raw = localStorage.getItem(CHAT_STORE_KEY)
     if (!raw) return []
     const parsed = JSON.parse(raw) as any[]
-    // 兼容旧数据：没有 id 的 session 补上 UUID
-    return parsed.map((s) => ({
-      id: s.id || crypto.randomUUID(),
-      title: s.title || '新对话',
-      messages: s.messages || [],
-      titleGenerated: !!s.titleGenerated,
-    }))
+    return parsed.map(normalizeSession)
   } catch {
     return []
   }
@@ -137,12 +228,11 @@ function loadPersistedSessions(): Session[] {
 const persistError = ref<string>('')
 
 /**
- * 持久化软预算(字符)。
+ * 持久化软预算(字符) —— 只在 IndexedDB 不可用、退回 localStorage 时才生效。
  *
  * localStorage 上限约 5M(Chromium 按 UTF-16 算,2 字节/字符),一份长会话
- * 带 steps/result 实测能到 1.8M 字符。以前是「有多少写多少,写爆了才 catch」——
- * 一旦撞线就是整份写不进去,用户看到的是「历史突然没了」。
- * 现在超预算先降级再写:宁可丢点细节,也别整份丢。
+ * 带 steps/result 实测能到 1.8M 字符。一旦撞线就是整份写不进去,用户看到的是
+ * 「历史突然没了」,所以退回 localStorage 时要先降级再写。
  */
 const PERSIST_BUDGET_CHARS = 2_000_000
 
@@ -204,16 +294,81 @@ function saveSessionsToLocal(sessions: Session[]) {
 
 const messages = ref<Message[]>([])
 // 惰性加载:路由是静态 import 的,ChatWindow 一被引入就会跑模块顶层。
-// 把 loadPersistedSessions() 提到顶层意味着 home / 弹幕 / 设置窗
-// 启动时都白解析一份完整会话列表(长会话下 JSON.parse 出来的对象
-// 比原字符串还大好几倍),而这些窗口压根用不到。
+// 把会话读取提到顶层意味着 home / 弹幕 / 设置窗启动时都白解析一份完整
+// 会话列表(长会话下 JSON.parse 出来的对象比原字符串还大好几倍),而这些窗口
+// 压根用不到 —— 现在更彻底:连 IndexedDB 都不打开,谁用谁调 hydrateSessions()。
 const sessions = ref<Session[]>([])
-let sessionsLoaded = false
+/** 会话是否已经从 IndexedDB 读回。写盘要等它为 true,否则会用空数组把历史冲掉 */
+const hydrated = ref(false)
+/** IndexedDB 不可用时退回 localStorage 旧路径 */
+let useLocalFallback = false
+let hydratePromise: Promise<void> | null = null
 
-function ensureSessionsLoaded() {
-  if (sessionsLoaded) return
-  sessionsLoaded = true
-  sessions.value = loadPersistedSessions()
+/**
+ * 一次性把旧 localStorage 里的会话搬进 IndexedDB。
+ *
+ * 故意**不删**旧的 symbix_chat_sessions:万一要回滚到旧版本,历史还在。
+ * 它不再被写入,所以也不会再产生跨窗口广播。
+ */
+async function migrateLocalToIdb(): Promise<void> {
+  let done = ''
+  try {
+    done = localStorage.getItem(IDB_MIGRATED_KEY) || ''
+  } catch {}
+  if (done === '1') return
+  const old = loadPersistedSessions()
+  if (old.length) {
+    await idbWriteAll(old)
+    console.log(`[chat] 已把 ${old.length} 个会话从 localStorage 迁移到 IndexedDB`)
+  }
+  try {
+    localStorage.setItem(IDB_MIGRATED_KEY, '1')
+  } catch {}
+}
+
+/** 读回全部会话(幂等:多次调用共用同一个 promise)。 */
+export function hydrateSessions(): Promise<void> {
+  if (hydratePromise) return hydratePromise
+  hydratePromise = (async () => {
+    try {
+      await migrateLocalToIdb()
+      sessions.value = await idbReadAll()
+    } catch (e) {
+      useLocalFallback = true
+      console.warn('[chat] IndexedDB 不可用,回退 localStorage:', e)
+      sessions.value = loadPersistedSessions()
+    }
+    hydrated.value = true
+  })()
+  return hydratePromise
+}
+
+/** 写盘入口:优先 IndexedDB,不可用时退回 localStorage。 */
+function saveSessions(list: Session[]) {
+  // 还没水合完就写 = 拿空数组冲掉历史
+  if (!hydrated.value) return
+  if (useLocalFallback) {
+    saveSessionsToLocal(list)
+    return
+  }
+  let plain: Session[]
+  try {
+    // 结构化克隆拿不了 Vue 的响应式 Proxy(DataCloneError),先 JSON 化一次。
+    // 这一步只发生在写入方(聊天窗)自己的堆里,不再跨窗口广播。
+    plain = JSON.parse(JSON.stringify(list)) as Session[]
+  } catch (e) {
+    persistError.value = e instanceof Error ? e.message : String(e)
+    return
+  }
+  idbWriteAll(plain).then(
+    () => {
+      persistError.value = ''
+    },
+    (e) => {
+      persistError.value = e instanceof Error ? e.message : String(e)
+      console.error('[chat] 会话写入 IndexedDB 失败:', e)
+    },
+  )
 }
 
 function loadPersistedActiveId(): string | null {
@@ -284,10 +439,11 @@ export function mapBackendSteps(
 }
 
 export function useChatStore() {
-  ensureSessionsLoaded()
+  // 立刻起读(不阻塞 setup);聊天窗在 onMounted 里再 await 一次拿结果
+  void hydrateSessions()
 
   function persistSessions() {
-    saveSessionsToLocal(sessions.value)
+    saveSessions(sessions.value)
   }
 
   function findSessionIndex(id: string): number {
@@ -299,17 +455,26 @@ export function useChatStore() {
     return sessions.value.find(s => s.id === activeSessionId.value) || null
   }
 
-  function clearAllSessions() {
+  async function clearAllSessions() {
     sessions.value = []
     messages.value = []
     activeSessionId.value = null
-    localStorage.removeItem(CHAT_STORE_KEY)
-    localStorage.removeItem(CHAT_ACTIVE_KEY)
+    try {
+      localStorage.removeItem(CHAT_STORE_KEY)
+      localStorage.removeItem(CHAT_ACTIVE_KEY)
+    } catch {}
+    try {
+      await idbClear()
+    } catch (e) {
+      console.warn('[chat] 清空 IndexedDB 会话失败:', e)
+    }
   }
 
   return {
     messages,
     sessions,
+    hydrated,
+    hydrateSessions,
     persistError,
     activeSessionId,
     persistSessions,

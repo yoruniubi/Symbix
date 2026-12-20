@@ -150,48 +150,105 @@ def start_oauth_connect(
 
 
 
-def initialize_mcp_servers():
-    """从配置文件启动所有 MCP servers"""
+def _prepare_server_cfg(server_id: str, config: dict) -> dict:
+    """把配置里的远程服务补齐成可连接的形状(注入 API Key / 决定是否走 OAuth)。"""
     import time as _time
 
+    cfg = dict(config or {})
+    if not cfg.get("url"):
+        return cfg
+    # 远程服务:若顶层 mcp_api_key 有该 server 的 key,注入 Authorization: Bearer
+    key = mcp_config.get_api_key(server_id)
+    has_key = bool(key)
+    if has_key:
+        headers = dict(cfg.get("headers") or {})
+        headers.setdefault("Authorization", f"Bearer {key}")
+        cfg["headers"] = headers
+    # 无 API Key 但存过 OAuth token 且仍可刷新 → 启用 OAuth 自动续期
+    # (token 过期但带 refresh_token,connector 遇 401 会静默刷新重连,
+    #  不弹浏览器;否则启动后永远连不上,需手动重授)
+    if not has_key:
+        tok = mcp_oauth_store.get_tokens_sync(server_id)
+        refreshable = bool(
+            tok
+            and (
+                tok.get("refresh_token")
+                or not tok.get("expires_at")
+                or float(tok.get("expires_at", 0)) > _time.time() + 30
+            )
+        )
+        if refreshable:
+            cfg["oauth"] = True
+            cfg["oauth_store"] = mcp_oauth_store
+            # 启动期不弹浏览器:refresh 失败就让用户在面板手动授权
+            cfg["oauth_no_browser_on_start"] = True
+    return cfg
+
+
+def _connect_one_server(server_id: str, config: dict, result: dict) -> None:
+    """真正去连一个 server;结果写进 result,异常不往外抛。"""
+    try:
+        cfg = _prepare_server_cfg(server_id, config)
+        result["ok"] = mcp_manager.add_from_config(server_id, cfg)
+    except Exception as e:
+        result["err"] = e
+
+
+# 单个 server 的握手超时(秒)。npx 首次下载 + MCP initialize 通常 < 30s;
+# OAuth 侧 ensure_oauth_token 自带硬上限,这里给 90s 足够又不至于让面板
+# 长时间停在「连接中」。
+MCP_INIT_TIMEOUT_S = 90.0
+
+
+def _init_one_server(server_id: str, config: dict) -> None:
+    """启动单个 MCP server,带握手超时。
+
+    add_from_config 是同步阻塞的(spawn 子进程等 initialize,或跑 OAuth 流程),
+    Python 没法强行中断线程,所以丢进子线程再 join(超时):到点还没完成就把
+    状态如实改成「连接超时」,而不是让面板永远显示「连接中」。僵尸线程即使
+    后来连上了也无害(它只会正常写回 servers)。
+    """
+    result: dict = {}
+    worker = threading.Thread(
+        target=_connect_one_server,
+        args=(server_id, config, result),
+        daemon=True,
+        name=f"mcp-connect-{server_id}",
+    )
+    worker.start()
+    worker.join(MCP_INIT_TIMEOUT_S)
+    if worker.is_alive():
+        mcp_manager.starting.discard(server_id)
+        mcp_manager.failed[server_id] = (
+            f"握手超时(超过 {int(MCP_INIT_TIMEOUT_S)}s 未完成)"
+        )
+        print(f"[MCP] Timeout starting server: {server_id}")
+        return
+    if result.get("err") is not None:
+        print(f"[MCP] Failed to start server '{server_id}': {result['err']}")
+    elif result.get("ok"):
+        print(f"[MCP] Started server: {server_id}")
+    else:
+        print(f"[MCP] Failed to start server: {server_id}")
+
+
+def initialize_mcp_servers():
+    """从配置文件启动所有 MCP servers。
+
+    每个 server 独立线程:原来是串行 for 循环,只要第一个 server 卡在握手/
+    授权里,后面的全部轮不到 —— 表现就是「MCP 突然全都连不上」
+    (alphaXiv 的 OAuth 就真这么卡过:GET 一个 streamable-HTTP 端点拿到
+    永不结束的 SSE 流,client.get() 永远读不完)。
+    """
     servers = mcp_config.get_servers()
     # 快照迭代:get_servers() 返回的是活引用,MCP 面板可能在初始化期间增删
     for server_id, config in list(servers.items()):
-        try:
-            cfg = dict(config or {})
-            # 远程服务:若顶层 mcp_api_key 有该 server 的 key,注入 Authorization: Bearer
-            if cfg.get("url"):
-                key = mcp_config.get_api_key(server_id)
-                has_key = bool(key)
-                if has_key:
-                    headers = dict(cfg.get("headers") or {})
-                    headers.setdefault("Authorization", f"Bearer {key}")
-                    cfg["headers"] = headers
-                # 无 API Key 但存过 OAuth token 且仍可刷新 → 启用 OAuth 自动续期
-                # (token 过期但带 refresh_token,connector 遇 401 会静默刷新重连,
-                #  不弹浏览器;否则启动后永远连不上,需手动重授)
-                if not has_key:
-                    tok = mcp_oauth_store.get_tokens_sync(server_id)
-                    refreshable = bool(
-                        tok
-                        and (
-                            tok.get("refresh_token")
-                            or not tok.get("expires_at")
-                            or float(tok.get("expires_at", 0)) > _time.time() + 30
-                        )
-                    )
-                    if refreshable:
-                        cfg["oauth"] = True
-                        cfg["oauth_store"] = mcp_oauth_store
-                        # 启动期不弹浏览器:refresh 失败就让用户在面板手动授权
-                        cfg["oauth_no_browser_on_start"] = True
-            success = mcp_manager.add_from_config(server_id, cfg)
-            if success:
-                print(f"[MCP] Started server: {server_id}")
-            else:
-                print(f"[MCP] Failed to start server: {server_id}")
-        except Exception as e:
-            print(f"[MCP] Failed to start server '{server_id}': {e}")
+        threading.Thread(
+            target=_init_one_server,
+            args=(server_id, config),
+            daemon=True,
+            name=f"mcp-init-{server_id}",
+        ).start()
 
 
 # 启动时初始化 MCP。
